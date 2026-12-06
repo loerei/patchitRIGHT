@@ -243,13 +243,80 @@ def get_body_range(
 # Indentation helpers
 # ---------------------------------------------------------------------------
 
+def _indent_width(indent: str, tabsize: int = 4) -> int:
+    """Return visual column width of a leading whitespace string."""
+    return len(indent.expandtabs(tabsize))
+
+
 def get_base_indent(lines_or_text: str | list[str]) -> str:
     """Extract the minimum leading whitespace indentation across non-empty lines."""
     lines = lines_or_text if isinstance(lines_or_text, list) else lines_or_text.split("\n")
-    non_empty = [l for l in lines if l.strip()]
+    non_empty = [line for line in lines if line.strip()]
     if not non_empty:
         return ""
-    return min((l[: len(l) - len(l.lstrip())] for l in non_empty), key=len)
+    return min(
+        (line[: len(line) - len(line.lstrip())] for line in non_empty),
+        key=_indent_width,
+    )
+
+
+def get_first_non_empty_indent(lines_or_text: str | list[str]) -> str:
+    """Extract the leading whitespace of the first non-empty line."""
+    lines = lines_or_text if isinstance(lines_or_text, list) else lines_or_text.split("\n")
+    for line in lines:
+        if line.strip():
+            return line[: len(line) - len(line.lstrip())]
+    return ""
+
+
+def maybe_normalize_indent_to_level(
+    replace_text: str,
+    target_indent: str,
+    *,
+    target_first_indent: str | None = None,
+) -> tuple[str, bool, str]:
+    """Re-indent ``replace_text`` to ``target_indent`` only when safe.
+
+    Skips global re-indentation when:
+    - The first non-empty line of ``replace_text`` already matches
+      ``target_first_indent`` (defaults to ``target_indent``).
+    - ``replace_text`` explicitly dedents (by visual column width) below its
+      own first non-empty line while the target does not.
+    """
+    replace_base = get_base_indent(replace_text)
+    if target_indent == replace_base:
+        return replace_text, False, ""
+
+    effective_target_first = target_indent if target_first_indent is None else target_first_indent
+    replace_first = get_first_non_empty_indent(replace_text)
+    if replace_first == effective_target_first:
+        return replace_text, False, ""
+
+    if (
+        _indent_width(replace_base) < _indent_width(replace_first)
+        and _indent_width(target_indent) == _indent_width(effective_target_first)
+    ):
+        return replace_text, False, ""
+
+    return normalize_indent(replace_text, target_indent)
+
+
+def maybe_normalize_indent(
+    target_text: str,
+    replace_text: str,
+    *,
+    require_target_indent: bool = True,
+) -> tuple[str, bool, str]:
+    """Re-indent ``replace_text`` to match ``target_text`` only when safe."""
+    target_base = get_base_indent(target_text)
+    if require_target_indent and not target_base:
+        return replace_text, False, ""
+
+    return maybe_normalize_indent_to_level(
+        replace_text,
+        target_base,
+        target_first_indent=get_first_non_empty_indent(target_text),
+    )
 
 
 def detect_indent(body_lines: list[str], signature_line: str, all_file_lines: list[str]) -> str:
@@ -258,7 +325,7 @@ def detect_indent(body_lines: list[str], signature_line: str, all_file_lines: li
     Returns the whitespace prefix that each body line should start with.
     """
     base = get_base_indent(body_lines)
-    if base or any(l.strip() for l in body_lines):
+    if base or any(line.strip() for line in body_lines):
         return base
 
     # Empty body fallback: signature indent + 1 level.
