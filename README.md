@@ -17,7 +17,7 @@ The idea was simple: keep the wins from editing via scripts, without breaking fi
 | **Edit by symbol or anchored lines** | No | Manual | Built-in |
 | **Multi-file / broadcast edits** | No | Manual | Built-in |
 | **Disk-side copy, move, slice** | No (re-type) | Yes | Yes |
-| **Retry without re-sending payload** | No | Yes | Yes |
+| **Retry without re-sending payload** | No | Yes (patch the script) | Yes (auto-stashed; resend only changes) |
 | **Pre-write syntax check** | No | Rarely (extra tokens) | Built-in |
 | **Atomic multi-file rollback** | No | Rarely (extra logic/risk) | Built-in |
 
