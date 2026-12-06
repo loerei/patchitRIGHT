@@ -1,6 +1,6 @@
 [project]
 name = "patchitright-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "AST-bounded safe search-and-replace and atomic multi-file edit MCP server"
 readme = "README.md"
 license = "MIT"
