@@ -51,7 +51,8 @@ class TestPatchCore:
         assert "success" in res
         assert res["success"] is True
         assert res["dryRun"] is True
-        assert "modified line 2" in res["message"]
+        assert "modified line 2" in res["diff_content"]
+        assert "message" not in res
         # Verify file is not changed
         assert app_file.read_text() == "line 1\nline 2\nline 3\n"
 
@@ -71,7 +72,7 @@ class TestPatchCore:
 
         assert "success" in res
         assert res["success"] is True
-        assert res["dryRun"] is False
+        assert "dryRun" not in res
         assert app_file.read_text() == "line 1\nmodified line 2\nline 3\n"
 
 
@@ -1014,9 +1015,10 @@ class TestSymbolScopeCore:
         assert res_dry["target_file"] == "app.py"
         assert res_dry["diff_content"] is not None
         assert "modified line 2" in res_dry["diff_content"]
-        assert res_dry["relocated_range"] is None
-        assert res_dry["did_you_mean_info"] is None
-        assert res_dry["modified_files"] is None
+        assert "relocated_range" not in res_dry
+        assert "did_you_mean_info" not in res_dry
+        assert "modified_files" not in res_dry
+        assert "message" not in res_dry
 
         # Live run
         res_live = patch_file(
@@ -1025,12 +1027,15 @@ class TestSymbolScopeCore:
             replace_content="modified line 2",
             dry_run=False
         )
+        assert res_live["success"] is True
         assert res_live["target_file"] == "app.py"
-        assert res_live["diff_content"] is None
-        assert res_live["relocated_range"] is None
-        assert res_live["did_you_mean_info"] is None
-        assert res_live["modified_files"] is None
-        assert "Successfully patched" in res_live["message"]
+        assert "dryRun" not in res_live
+        assert "diff_content" not in res_live
+        assert "relocated_range" not in res_live
+        assert "did_you_mean_info" not in res_live
+        assert "modified_files" not in res_live
+        assert "message" not in res_live
+        assert "modified line 2" in app_file.read_text()
 
 
     def test_replacements_pipeline_syntax_validation_error(self, tmp_path, monkeypatch):

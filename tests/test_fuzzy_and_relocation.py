@@ -102,8 +102,10 @@ class TestFuzzyAndRelocation:
 
         assert "success" in res
         assert res["success"] is True
-        assert "applied via 'did_you_mean' fallback" in res["message"]
-        assert "similarity 88%" in res["message"]
+        assert res["is_did_you_mean_applied"] is True
+        assert res["did_you_mean_info"]["applied"] is True
+        assert round(res["did_you_mean_info"]["similarity"] * 100) == 88
+        assert "message" not in res
 
         expected_content = (
             "def test_func():\n"
@@ -114,8 +116,9 @@ class TestFuzzyAndRelocation:
 
 
     def test_did_you_mean_cache_suggestion(self, tmp_path, monkeypatch):
-        """patch_file must cache the suggested patch on error so it can be applied via apply_last_dry_run."""
+        """When PATCHITRIGHT_SHOW_LEGACY=true, patch_file caches the suggested patch on error for apply_last_dry_run."""
         monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PATCHITRIGHT_SHOW_LEGACY", "true")
         app_file = tmp_path / "app.py"
         app_file.write_text(
             "def test_func():\n"
@@ -133,10 +136,11 @@ class TestFuzzyAndRelocation:
         )
 
         assert "error" in res
+        assert "message" not in res
         assert "run_id" in res
         assert "expires_in" in res
-        assert "apply_last_dry_run" in res["message"]
-        
+        assert "apply_last_dry_run" in res["error"]
+
         # Verify the file is not changed yet
         assert "hello_world" in app_file.read_text()
 
@@ -144,7 +148,7 @@ class TestFuzzyAndRelocation:
         from patchitright_mcp.patch_file import apply_last_dry_run
         apply_res = apply_last_dry_run(run_id=res["run_id"])
         assert apply_res["success"] is True
-        
+
         # Verify the suggested patch was successfully applied
         expected_content = (
             "def test_func():\n"
@@ -152,6 +156,65 @@ class TestFuzzyAndRelocation:
             "    return val\n"
         )
         assert app_file.read_text() == expected_content
+
+
+    def test_did_you_mean_omits_legacy_hint_by_default(self, tmp_path, monkeypatch):
+        """By default (PATCHITRIGHT_SHOW_LEGACY unset), no_match omits run_id, expires_in, and apply_last_dry_run hint."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PATCHITRIGHT_SHOW_LEGACY", raising=False)
+        monkeypatch.delenv("SHOW_LEGACY", raising=False)
+        app_file = tmp_path / "app.py"
+        app_file.write_text(
+            "def test_func():\n"
+            "    val = 'hello_world'\n"
+            "    return val\n"
+        )
+
+        res = patch_file(
+            target_file="app.py",
+            search_content="val = 'hello_worl'",
+            replace_content="val = 'new'",
+            did_you_mean=False,
+            dry_run=False,
+        )
+
+        assert res.get("no_match") is True
+        assert "Did you mean (lines 2 to 2" in res["error"]
+        assert "apply_last_dry_run" not in res["error"]
+        assert "run_id" not in res
+        assert "expires_in" not in res
+        assert "message" not in res
+
+
+    def test_did_you_mean_truncates_large_preview(self, tmp_path, monkeypatch):
+        """Large no_match suggestions must be capped to head+tail with omitted line count while preserving line range."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("PATCHITRIGHT_SHOW_LEGACY", raising=False)
+        monkeypatch.delenv("SHOW_LEGACY", raising=False)
+        app_file = tmp_path / "big.py"
+        body_lines = [f"    x_{i} = {i}" for i in range(1, 101)]
+        app_file.write_text("def big_func():\n" + "\n".join(body_lines) + "\n    return x_100\n")
+
+        # Mutate one line near the middle of a 90-line search block
+        search_lines = list(body_lines[:90])
+        search_lines[45] = "    x_46 = 999999  # mismatch"
+
+        res = patch_file(
+            target_file="big.py",
+            search_content="\n".join(search_lines),
+            replace_content="    pass",
+            did_you_mean=False,
+            dry_run=False,
+        )
+
+        assert res.get("no_match") is True
+        err = res["error"]
+        assert "Did you mean (lines 2 to 91" in err
+        assert "lines omitted) ..." in err
+        assert "x_1 = 1" in err
+        assert "x_90 = 90" in err
+        assert "x_45 = 45" not in err
+        assert len(err) < 2000
 
 
     def test_classic_patch_relocation_not_found_fail(self, tmp_path, monkeypatch):
@@ -191,7 +254,9 @@ class TestFuzzyAndRelocation:
 
         assert "success" in res
         assert res["success"] is True
-        assert "relocated" in res["message"]
+        assert res["is_relocated"] is True
+        assert res["relocated_range"] == {"start_line": 4, "end_line": 4}
+        assert "message" not in res
         assert app_file.read_text() == "line 1\nline 2\nline 3\nmodified 4\nline 5\n"
 
 

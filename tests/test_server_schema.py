@@ -65,9 +65,10 @@ async def test_patchitright_guide():
 
     # Call the tool (general fallback)
     results = await call_tool("patchitright_guide", {})
-    assert len(results) == 1
+    assert results.isError is False
+    assert len(results.content) == 1
     import json
-    data = json.loads(results[0].text)
+    data = json.loads(results.content[0].text)
     assert "version" in data
     assert "content" in data
     assert "patchitright-mcp" in data["content"]
@@ -76,23 +77,23 @@ async def test_patchitright_guide():
 
     # Call the tool (single string js_ts - for robustness / backward compatibility)
     results_js = await call_tool("patchitright_guide", {"file_type": "js_ts"})
-    data_js = json.loads(results_js[0].text)
+    data_js = json.loads(results_js.content[0].text)
     assert "JavaScript / TypeScript Clean-Code" in data_js["content"]
     assert "Native Imports" in data_js["content"]
 
     # Call the tool (single string html_css)
     results_html = await call_tool("patchitright_guide", {"file_type": "html_css"})
-    data_html = json.loads(results_html[0].text)
+    data_html = json.loads(results_html.content[0].text)
     assert "HTML / CSS Accessibility" in data_html["content"]
 
     # Call the tool (single string python)
     results_py = await call_tool("patchitright_guide", {"file_type": "python"})
-    data_py = json.loads(results_py[0].text)
+    data_py = json.loads(results_py.content[0].text)
     assert "Python Security Guidelines" in data_py["content"]
 
     # Call the tool (list: js_ts and html_css)
     results_list = await call_tool("patchitright_guide", {"file_type": ["js_ts", "html_css"]})
-    data_list = json.loads(results_list[0].text)
+    data_list = json.loads(results_list.content[0].text)
     assert "JavaScript / TypeScript Clean-Code" in data_list["content"]
     assert "HTML / CSS Accessibility" in data_list["content"]
     assert "Python Security Guidelines" not in data_list["content"]

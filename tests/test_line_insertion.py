@@ -156,7 +156,8 @@ class TestLineBasedInsertion:
         )
         assert res["success"] is True
         assert res["dryRun"] is True
-        assert "+import os" in res["message"]
+        assert "+import os" in res["diff_content"]
+        assert "message" not in res
         assert res["run_id"] is not None
 
 

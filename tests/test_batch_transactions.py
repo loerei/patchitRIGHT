@@ -182,7 +182,7 @@ class TestBatchTransactions:
         )
 
         assert res_dry["target_file"] == "f1.py"
-        assert res_dry["diff_content"] is None
+        assert "diff_content" not in res_dry
         assert res_dry["modified_files"] is not None
         assert len(res_dry["modified_files"]) == 2
         assert res_dry["modified_files"][0]["target_file"] == "f1.py"
@@ -368,7 +368,8 @@ class TestApplyLastDryRun:
         apply_res = apply_last_dry_run(run_id=run_id)
 
         assert apply_res["success"] is True
-        assert apply_res.get("dryRun") is False
+        assert "dryRun" not in apply_res
+        assert apply_res["run_id"] == run_id
         assert f.read_text() == "line 1\nmodified line 2\nline 3\n"
 
 
