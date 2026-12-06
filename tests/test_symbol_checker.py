@@ -1,4 +1,3 @@
-import pytest
 from patchitright_mcp.symbol_checker import (
     normalize_lf,
     mask_comments_and_strings,
@@ -428,6 +427,143 @@ def test_detect_omitted_symbols_shebang_js_no_hang():
     )
     assert len(warnings) == 1
     assert "Symbol Omission Alert: 'helper'" in warnings[0]
+
+
+def test_python_scope_aware_no_false_positives_on_types_prose_kwargs_and_local_imports():
+    file_content = (
+        "from typing import Any\n"
+        "\n"
+        "def func_a(auto_indent: bool = False) -> dict[str, Any]:\n"
+        "    from .indent_utils import detect_indent, normalize_indent\n"
+        "    schema = dict(name='tool', description='Check tool, and files')\n"
+        "    indent = detect_indent('  x')\n"
+        "    return {'indent': indent, 'schema': schema, 'flag': auto_indent}\n"
+        "\n"
+        "def func_b(text: str) -> str:\n"
+        "    from .indent_utils import normalize_indent\n"
+        "    return normalize_indent(text)\n"
+    )
+    original_slice = (
+        "def func_a(auto_indent: bool = False) -> dict[str, Any]:\n"
+        "    from .indent_utils import detect_indent, normalize_indent\n"
+        "    schema = dict(name='tool', description='Check tool, and files')"
+    )
+    replace_content = (
+        "def func_a(auto_indent: bool = True) -> dict[str, Any]:\n"
+        "    from .indent_utils import detect_indent\n"
+        "    schema = dict(label='updated')"
+    )
+    match_start = file_content.find(original_slice)
+    match_end = match_start + len(original_slice)
+
+    warnings = detect_omitted_symbols(
+        file_content=file_content,
+        match_start=match_start,
+        match_end=match_end,
+        original_slice=original_slice,
+        replace_content=replace_content,
+        filename="engine.py",
+    )
+    assert warnings == []
+
+
+def test_python_scope_aware_detects_real_omitted_binding_and_param():
+    file_content = (
+        "def compute(scale_factor: int) -> int:\n"
+        "    base_offset = 10\n"
+        "    return base_offset * scale_factor\n"
+    )
+    original_slice = "    base_offset = 10\n"
+    replace_content = "    # removed\n"
+    match_start = file_content.find(original_slice)
+    match_end = match_start + len(original_slice)
+
+    warnings = detect_omitted_symbols(
+        file_content=file_content,
+        match_start=match_start,
+        match_end=match_end,
+        original_slice=original_slice,
+        replace_content=replace_content,
+        filename="calc.py",
+    )
+    assert len(warnings) == 1
+    assert "Symbol Omission Alert: 'base_offset'" in warnings[0]
+    assert "lines 3" in warnings[0]
+
+    # Deleting a parameter still referenced in the body
+    sig_old = "def compute(scale_factor: int) -> int:"
+    sig_new = "def compute() -> int:"
+    s_start = file_content.find(sig_old)
+    s_end = s_start + len(sig_old)
+    param_warnings = detect_omitted_symbols(
+        file_content=file_content,
+        match_start=s_start,
+        match_end=s_end,
+        original_slice=sig_old,
+        replace_content=sig_new,
+        filename="calc.py",
+    )
+    assert len(param_warnings) == 1
+    assert "Symbol Omission Alert: 'scale_factor'" in param_warnings[0]
+
+
+def test_python_star_import_does_not_false_positive():
+    file_content = (
+        "from helpers import *\n"
+        "def run():\n"
+        "    helper_fn = lambda: 1\n"
+        "    return helper_fn()\n"
+    )
+    original_slice = "    helper_fn = lambda: 1\n"
+    replace_content = ""
+    match_start = file_content.find(original_slice)
+    match_end = match_start + len(original_slice)
+
+    warnings = detect_omitted_symbols(
+        file_content=file_content,
+        match_start=match_start,
+        match_end=match_end,
+        original_slice=original_slice,
+        replace_content=replace_content,
+        filename="star.py",
+    )
+    assert warnings == []
+
+
+def test_python_extract_declarations_fallback_ignores_prose_kwargs_and_types():
+    incomplete = (
+        "    def broken_fn(auto_indent: bool = False, items: dict[str, Any] = None:\n"
+        "        msg = 'alpha, and beta, tool, files'\n"
+        "        call_fn(name='x', description='y')\n"
+        "        if left_val == right_val:\n"
+        "            real_var = 42\n"
+    )
+    decls = extract_declarations(incomplete, "partial.py")
+    assert "broken_fn" in decls
+    assert "real_var" in decls
+    for fp in ("bool", "Any", "and", "tool", "files", "name", "description", "left_val", "right_val"):
+        assert fp not in decls
+
+
+def test_python_detect_net_omitted_symbols_scope_aware():
+    patched_ok = (
+        "def func_a():\n"
+        "    return 1\n"
+        "\n"
+        "def func_b(x):\n"
+        "    from .mod import normalize_indent\n"
+        "    return normalize_indent(x)\n"
+    )
+    assert detect_net_omitted_symbols(patched_ok, {"normalize_indent"}, "mod.py") == []
+
+    patched_broken = (
+        "def func_a(x):\n"
+        "    return normalize_indent(x)\n"
+    )
+    warnings = detect_net_omitted_symbols(patched_broken, {"normalize_indent"}, "mod.py")
+    assert len(warnings) == 1
+    assert "Symbol Omission Alert: 'normalize_indent'" in warnings[0]
+
 
 
 

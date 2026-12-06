@@ -1,10 +1,29 @@
+import ast
+import builtins
+import keyword
 import os
 import re
+import textwrap
 from pathlib import Path
 
 SUPPORTED_EXTENSIONS = {".js", ".ts", ".jsx", ".tsx", ".py"}
 MAX_FILE_LINES = 5000
 MAX_FILE_BYTES = 500 * 1024
+
+_PYTHON_BUILTINS = frozenset(dir(builtins)) | frozenset({
+    "__file__",
+    "__name__",
+    "__doc__",
+    "__package__",
+    "__spec__",
+    "__loader__",
+    "__cached__",
+    "__annotations__",
+    "__builtins__",
+    "__debug__",
+})
+_PYTHON_KEYWORDS = frozenset(keyword.kwlist) | frozenset(getattr(keyword, "softkwlist", ()))
+_PYTHON_NON_DECLS = _PYTHON_BUILTINS | _PYTHON_KEYWORDS | frozenset({"self", "cls"})
 
 DEFAULT_TRANSIENT_SYMBOLS = {
     "err", "val", "key", "id", "req", "res", "data", "item", "config", "buf", "str", "self", "cls"
@@ -190,31 +209,75 @@ def extract_declarations(code_slice: str, filename: str) -> set[str]:
     norm = normalize_lf(code_slice)
 
     if is_python:
-        import ast
+        dedented = textwrap.dedent(norm)
         try:
-            tree = ast.parse(norm)
+            tree = ast.parse(dedented)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     decls.add(node.name)
-                    all_args = node.args.args + node.args.kwonlyargs + ([node.args.vararg] if node.args.vararg else []) + ([node.args.kwarg] if node.args.kwarg else [])
+                    all_args = (
+                        list(getattr(node.args, "posonlyargs", ()))
+                        + list(node.args.args)
+                        + list(node.args.kwonlyargs)
+                        + ([node.args.vararg] if node.args.vararg else [])
+                        + ([node.args.kwarg] if node.args.kwarg else [])
+                    )
                     for arg in all_args:
-                        if arg and arg.arg not in ("self", "cls"):
+                        if arg and arg.arg not in _PYTHON_NON_DECLS:
                             decls.add(arg.arg)
                 elif isinstance(node, ast.ClassDef):
                     decls.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        bound = alias.asname or alias.name.split(".")[0]
+                        if bound not in _PYTHON_NON_DECLS:
+                            decls.add(bound)
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        bound = alias.asname or alias.name
+                        if bound not in _PYTHON_NON_DECLS:
+                            decls.add(bound)
                 elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                    if node.id not in ("self", "cls"):
+                    if node.id not in _PYTHON_NON_DECLS:
                         decls.add(node.id)
-        except Exception:
-            # Fallback for partial/incomplete Python code snippets
-            for m in re.finditer(r'\bdef\s+([a-zA-Z_]\w*)', norm):
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    if node.name not in _PYTHON_NON_DECLS:
+                        decls.add(node.name)
+        except SyntaxError:
+            # Fallback for partial/incomplete Python code snippets (masked first to avoid prose/string FPs)
+            masked = mask_comments_and_strings(dedented, filename)
+            for m in re.finditer(r'\bdef\s+([a-zA-Z_]\w*)', masked):
                 decls.add(m.group(1))
-            for m in re.finditer(r'\bclass\s+([a-zA-Z_]\w*)', norm):
+            for m in re.finditer(r'\bclass\s+([a-zA-Z_]\w*)', masked):
                 decls.add(m.group(1))
-            for m in re.finditer(r'(?<!\.)\b([a-zA-Z_]\w*)\s*(?:=\s*|,\s*([a-zA-Z_]\w*))', norm):
-                for group in m.groups():
-                    if group and group not in ("self", "cls"):
-                        decls.add(group)
+            for m in re.finditer(
+                r'^[ \t]*([a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]\w*)*)\s*(?::[^=\n]+)?=(?!=)',
+                masked,
+                re.MULTILINE,
+            ):
+                for part in m.group(1).split(","):
+                    ident = part.strip()
+                    if ident and ident not in _PYTHON_NON_DECLS:
+                        decls.add(ident)
+            for m in re.finditer(r'^[ \t]*from\s+[\w.]+\s+import\s+([^\n#\\]+)', masked, re.MULTILINE):
+                for item in m.group(1).strip(" ()").split(","):
+                    item = item.strip()
+                    if not item or item == "*":
+                        continue
+                    bound = item.split(" as ")[1].strip() if " as " in item else item
+                    if bound and bound.isidentifier() and bound not in _PYTHON_NON_DECLS:
+                        decls.add(bound)
+            for m in re.finditer(r'^[ \t]*import\s+([^\n#\\]+)', masked, re.MULTILINE):
+                for item in m.group(1).split(","):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    bound = item.split(" as ")[1].strip() if " as " in item else item.split(".")[0].strip()
+                    if bound and bound.isidentifier() and bound not in _PYTHON_NON_DECLS:
+                        decls.add(bound)
+        decls -= _PYTHON_NON_DECLS
     else:
         # JS/TS declarations: const/let/var/function/class/interface/type
         for m in re.finditer(r'\b(?:const|let|var|function|class|interface|type)\s+([a-zA-Z_$][\w$]*)', norm):
@@ -321,6 +384,303 @@ def _find_symbol_reference_lines(symbol: str, patched_lines: list[str]) -> list[
             ref_lines.append(line_idx)
     return sorted(set(ref_lines))
 
+def _collect_scope_bindings(
+    stmts: list[ast.stmt],
+    module_bindings: set[str],
+    is_module: bool,
+) -> tuple[set[str], bool]:
+    """
+    Collects names bound directly in a scope's statement list (without descending
+    into nested function/class/lambda/comprehension scopes, except `NamedExpr`
+    inside comprehensions and `global` stores into module_bindings).
+    """
+    bindings: set[str] = set()
+    global_names: set[str] = set()
+    has_star_import = False
+
+    def _collect_pattern_names(pattern: ast.AST) -> None:
+        if isinstance(pattern, ast.MatchAs) and pattern.name:
+            bindings.add(pattern.name)
+        elif isinstance(pattern, ast.MatchStar) and pattern.name:
+            bindings.add(pattern.name)
+        elif isinstance(pattern, ast.MatchMapping) and pattern.rest:
+            bindings.add(pattern.rest)
+        for child in ast.iter_child_nodes(pattern):
+            _collect_pattern_names(child)
+
+    def _collect_walrus_in_comp(node: ast.AST) -> None:
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            bindings.add(node.target.id)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        for child in ast.iter_child_nodes(node):
+            _collect_walrus_in_comp(child)
+
+    def _walk(node: ast.AST) -> None:
+        nonlocal has_star_import
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings.add(node.name)
+            for dec in node.decorator_list:
+                _walk(dec)
+            for default in node.args.defaults:
+                _walk(default)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    _walk(default)
+            return
+        if isinstance(node, ast.ClassDef):
+            bindings.add(node.name)
+            for dec in node.decorator_list:
+                _walk(dec)
+            for base in node.bases:
+                _walk(base)
+            for kw in node.keywords:
+                _walk(kw)
+            return
+        if isinstance(node, ast.Lambda):
+            for default in node.args.defaults:
+                _walk(default)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    _walk(default)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            if node.generators:
+                _walk(node.generators[0].iter)
+            _collect_walrus_in_comp(node)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bindings.add(alias.asname or alias.name.split(".")[0])
+            return
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    has_star_import = True
+                else:
+                    bindings.add(alias.asname or alias.name)
+            return
+        if isinstance(node, ast.Global):
+            global_names.update(node.names)
+            return
+        if isinstance(node, ast.Nonlocal):
+            return
+        if isinstance(node, ast.ExceptHandler):
+            if node.name:
+                bindings.add(node.name)
+        elif hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+            if isinstance(node.name, ast.Name):
+                bindings.add(node.name.id)
+            return
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            if not is_module and node.id in global_names:
+                module_bindings.add(node.id)
+            else:
+                bindings.add(node.id)
+            return
+        elif hasattr(ast, "match_case") and isinstance(node, ast.match_case):
+            _collect_pattern_names(node.pattern)
+            if node.guard is not None:
+                _walk(node.guard)
+            for s in node.body:
+                _walk(s)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _walk(child)
+
+    for stmt in stmts:
+        _walk(stmt)
+
+    return bindings, has_star_import
+
+
+def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[str], bool]:
+    """
+    Performs LEGB scope analysis on a parsed Python module.
+    Returns:
+      - unbound_refs: mapping of symbol -> set of 1-based line numbers where referenced unbound
+      - all_bound: set of all symbol names bound in any scope of the module
+      - has_star_import: True if a wildcard import (`from x import *`) is present
+    """
+    module_bindings: set[str] = set()
+    top_bindings, has_star_import = _collect_scope_bindings(tree.body, module_bindings, is_module=True)
+    module_bindings.update(top_bindings)
+
+    all_bound: set[str] = set(module_bindings)
+    unbound_refs: dict[str, set[int]] = {}
+
+    def _record_load(name_node: ast.Name, visible: set[str]) -> None:
+        sym = name_node.id
+        if sym in visible or sym in module_bindings or sym in _PYTHON_BUILTINS:
+            return
+        unbound_refs.setdefault(sym, set()).add(getattr(name_node, "lineno", 1))
+
+    def _type_param_names(node: ast.AST) -> set[str]:
+        names: set[str] = set()
+        for tp in getattr(node, "type_params", ()):
+            tp_name = getattr(tp, "name", None)
+            if isinstance(tp_name, str):
+                names.add(tp_name)
+        return names
+
+    def _arg_names(args: ast.arguments) -> set[str]:
+        names: set[str] = set()
+        for arg in (
+            list(getattr(args, "posonlyargs", ()))
+            + list(args.args)
+            + list(args.kwonlyargs)
+            + ([args.vararg] if args.vararg else [])
+            + ([args.kwarg] if args.kwarg else [])
+        ):
+            if arg:
+                names.add(arg.arg)
+        return names
+
+    def _visit(node: ast.AST, visible: set[str], closure_visible: set[str]) -> None:
+        nonlocal has_star_import
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                _record_load(node, visible)
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit(dec, visible, closure_visible)
+            tp_names = _type_param_names(node)
+            sig_visible = visible | tp_names
+            for arg in (
+                list(getattr(node.args, "posonlyargs", ()))
+                + list(node.args.args)
+                + list(node.args.kwonlyargs)
+                + ([node.args.vararg] if node.args.vararg else [])
+                + ([node.args.kwarg] if node.args.kwarg else [])
+            ):
+                if arg and arg.annotation is not None:
+                    _visit(arg.annotation, sig_visible, closure_visible)
+            if node.returns is not None:
+                _visit(node.returns, sig_visible, closure_visible)
+            for default in node.args.defaults:
+                _visit(default, visible, closure_visible)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    _visit(default, visible, closure_visible)
+
+            body_bindings, body_star = _collect_scope_bindings(node.body, module_bindings, is_module=False)
+            if body_star:
+                has_star_import = True
+            local_bindings = body_bindings | _arg_names(node.args) | tp_names
+            all_bound.update(local_bindings)
+            fn_visible = closure_visible | local_bindings
+            for stmt in node.body:
+                _visit(stmt, fn_visible, fn_visible)
+            return
+
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                _visit(dec, visible, closure_visible)
+            tp_names = _type_param_names(node)
+            base_visible = visible | tp_names
+            for base in node.bases:
+                _visit(base, base_visible, closure_visible)
+            for kw in node.keywords:
+                _visit(kw.value, base_visible, closure_visible)
+
+            class_bindings, class_star = _collect_scope_bindings(node.body, module_bindings, is_module=False)
+            if class_star:
+                has_star_import = True
+            local_bindings = class_bindings | tp_names
+            all_bound.update(local_bindings)
+            # Class body sees class bindings, but methods inside do NOT inherit class scope in LEGB
+            class_visible = closure_visible | local_bindings
+            nested_closure = closure_visible | tp_names
+            for stmt in node.body:
+                _visit(stmt, class_visible, nested_closure)
+            return
+
+        if isinstance(node, ast.Lambda):
+            for default in node.args.defaults:
+                _visit(default, visible, closure_visible)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    _visit(default, visible, closure_visible)
+            params = _arg_names(node.args)
+            all_bound.update(params)
+            lam_visible = closure_visible | params
+            _visit(node.body, lam_visible, lam_visible)
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_bindings: set[str] = set()
+            for idx, gen in enumerate(node.generators):
+                if idx == 0:
+                    _visit(gen.iter, visible, closure_visible)
+                for target_node in ast.walk(gen.target):
+                    if isinstance(target_node, ast.Name) and isinstance(target_node.ctx, ast.Store):
+                        comp_bindings.add(target_node.id)
+                comp_visible = visible | comp_bindings
+                if idx > 0:
+                    _visit(gen.iter, comp_visible, closure_visible | comp_bindings)
+                for if_clause in gen.ifs:
+                    _visit(if_clause, comp_visible, closure_visible | comp_bindings)
+            all_bound.update(comp_bindings)
+            comp_visible = visible | comp_bindings
+            comp_closure = closure_visible | comp_bindings
+            if isinstance(node, ast.DictComp):
+                _visit(node.key, comp_visible, comp_closure)
+                _visit(node.value, comp_visible, comp_closure)
+            else:
+                _visit(node.elt, comp_visible, comp_closure)
+            return
+
+        if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+            tp_names = _type_param_names(node)
+            all_bound.update(tp_names)
+            _visit(node.value, visible | tp_names, closure_visible | tp_names)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, visible, closure_visible)
+
+    for stmt in tree.body:
+        _visit(stmt, module_bindings, module_bindings)
+
+    return unbound_refs, all_bound, has_star_import
+
+
+def _detect_python_omitted_symbols(norm_file: str, patched_content: str) -> list[str] | None:
+    """
+    Scope-aware Python omission detector comparing full-file AST before vs after patch.
+    Returns None if either file fails to parse (caller should fall back to heuristic path).
+    """
+    try:
+        before_tree = ast.parse(norm_file)
+        after_tree = ast.parse(patched_content)
+    except SyntaxError:
+        return None
+
+    unbound_before, bound_before, _ = _analyze_python_scopes(before_tree)
+    unbound_after, _, after_star = _analyze_python_scopes(after_tree)
+    if after_star:
+        return []
+
+    warnings = []
+    for sym in sorted(unbound_after):
+        if is_transient_symbol(sym):
+            continue
+        if sym not in bound_before:
+            continue
+        if sym in unbound_before:
+            continue
+        ref_lines = sorted(unbound_after[sym])
+        if ref_lines:
+            line_str = ", ".join(map(str, ref_lines))
+            warnings.append(
+                f"Symbol Omission Alert: '{sym}' was declared in original slice and referenced on lines {line_str}, but is missing from replace_content."
+            )
+    return warnings
+
+
 def detect_omitted_symbols(
     file_content: str,
     match_start: int,
@@ -341,6 +701,14 @@ def detect_omitted_symbols(
     if len(lines) > MAX_FILE_LINES or len(norm_file.encode('utf-8')) > MAX_FILE_BYTES:
         return []
 
+    patched_content = norm_file[:match_start] + replace_content + norm_file[match_end:]
+
+    ext = Path(filename).suffix.lower() if filename else ""
+    if ext == ".py":
+        py_warnings = _detect_python_omitted_symbols(norm_file, patched_content)
+        if py_warnings is not None:
+            return py_warnings
+
     declared_symbols = extract_declarations(original_slice, filename)
     if not declared_symbols:
         return []
@@ -350,7 +718,6 @@ def detect_omitted_symbols(
     if not omitted_symbols:
         return []
 
-    patched_content = norm_file[:match_start] + replace_content + norm_file[match_end:]
     patched_masked = mask_comments_and_strings(patched_content, filename)
     patched_lines = patched_masked.splitlines()
 
@@ -376,6 +743,28 @@ def detect_net_omitted_symbols(
         return []
 
     norm_patched = normalize_lf(patched_content)
+    ext = Path(filename).suffix.lower() if filename else ""
+    if ext == ".py":
+        try:
+            after_tree = ast.parse(norm_patched)
+        except SyntaxError:
+            after_tree = None
+        if after_tree is not None:
+            unbound_after, _, after_star = _analyze_python_scopes(after_tree)
+            if after_star:
+                return []
+            warnings = []
+            for symbol in sorted(deleted_symbols):
+                if is_transient_symbol(symbol):
+                    continue
+                ref_lines = sorted(unbound_after.get(symbol, ()))
+                if ref_lines:
+                    line_str = ", ".join(map(str, ref_lines))
+                    warnings.append(
+                        f"Symbol Omission Alert: '{symbol}' was declared in original slice and referenced on lines {line_str}, but is missing from replace_content."
+                    )
+            return warnings
+
     retained_symbols = extract_declarations(norm_patched, filename)
     omitted_symbols = deleted_symbols - retained_symbols
     if not omitted_symbols:
