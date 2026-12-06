@@ -51,6 +51,11 @@ _WRITE_SLICE_PROPERTIES: dict[str, Any] = {
 }
 
 _PATCH_OP_PROPERTIES: dict[str, Any] = {
+    "index": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "0-based item index for sparse retry_run_id overrides.",
+    },
     "search_content": {
         "type": "string",
         "description": "Exact block to match uniquely in scope unless allow_multiple=true or expected_occurrences > 1.",
@@ -191,6 +196,11 @@ _WRITE_BATCH_ITEM_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": "Accepts any top-level write_file property per file.",
     "properties": {
+        "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0-based item index for sparse retry_run_id overrides.",
+        },
         "target_file": {"type": "string"},
         "path": {"type": "string"},
         "code_content": {"type": "string"},
@@ -202,6 +212,7 @@ _WRITE_BATCH_ITEM_SCHEMA: dict[str, Any] = {
     "anyOf": [
         {"required": ["target_file"]},
         {"required": ["path"]},
+        {"required": ["index"]},
     ],
 }
 
@@ -210,6 +221,11 @@ _PATCH_BATCH_ITEM_SCHEMA: dict[str, Any] = {
     "description": "Accepts any top-level patch_file or write_file property per file; omitted fields inherit top-level defaults.",
     "allOf": [{"$ref": "#/$defs/PatchOp"}],
     "properties": {
+        "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0-based item index for sparse retry_run_id overrides.",
+        },
         "target_file": {"type": "string"},
         "path": {"type": "string"},
         "action": {
@@ -229,6 +245,7 @@ _PATCH_BATCH_ITEM_SCHEMA: dict[str, Any] = {
     "anyOf": [
         {"required": ["target_file"]},
         {"required": ["path"]},
+        {"required": ["index"]},
     ],
 }
 
@@ -282,6 +299,10 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
             "items": copy.deepcopy(_PATCH_BATCH_ITEM_SCHEMA),
             "description": "Per-file operations ('patch', 'write', or 'delete') executed in one atomic transaction.",
         },
+        "retry_run_id": {
+            "type": "string",
+            "description": "run_id from a failed patch_file call to retry while sending only overridden fields (pass null to clear a field; use 0-based index in files/replacements).",
+        },
     }
 
     write_file_properties: dict[str, Any] = {
@@ -290,6 +311,10 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
             "type": "array",
             "items": copy.deepcopy(_WRITE_BATCH_ITEM_SCHEMA),
             "description": "Batch of file write/copy/slice operations executed in one atomic transaction.",
+        },
+        "retry_run_id": {
+            "type": "string",
+            "description": "run_id from a failed write_file call to retry while sending only overridden fields (pass null to clear a field; use 0-based index in files).",
         },
     }
 
@@ -322,6 +347,7 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
                     {"required": ["target_files"]},
                     {"required": ["target_glob"]},
                     {"required": ["files"]},
+                    {"required": ["retry_run_id"]},
                 ],
             },
         ),
@@ -340,6 +366,7 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
                     {"required": ["content"]},
                     {"required": ["source_file"]},
                     {"required": ["files"]},
+                    {"required": ["retry_run_id"]},
                 ],
             },
         ),
