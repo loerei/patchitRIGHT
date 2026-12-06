@@ -9,13 +9,11 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 
 ## Guides
 
-1. Use this MCP's tools `patch_file` or `write_file` when touching codes that you don't want to break. It warns or stops you when your edit introduces a syntax error.
-2. Use `write_file` to create new files, copy/move/slice from `source_file`, or rewrite an existing file when intended. For localized edits, use `patch_file` so you don't accidentally drop or change something.
-3. Insert code at line: Inserts directly **ABOVE** `insert_line` N (`1` = top of file, `-1` = EOF).
-4. If you don't have a clear context of the `target_file` (e.g., you haven't read it, you just hit a checkpoint/context compression), read the file again to make sure you're not hallucinating on your patches.
-5. Include `"did_you_mean": true` if you want to apply fuzzy search for `search_content`. When `did_you_mean` is triggered, it means you hallucinated somewhere, so better re-read the file.
-6. If output is redirected to `output.txt`, inspect the log file.
-7. **Retry failed calls without resending payloads**: Every failed `patch_file` or `write_file` call returns a `run_id`. Pass `"retry_run_id": "<run_id>"` with only the changed fields (pass `null` to clear a stashed field; use 0-based `"index"` inside `files` or `replacements` to patch a single item).
+1. Use `patch_file` for localized edits to existing files and `write_file` to create, copy/move/slice (`source_file`), or intentionally overwrite files. Both validate syntax before writing.
+2. Insert code at line: `insert_line` inserts directly **ABOVE** line N (`1` = top of file, `-1` = EOF).
+3. If file context is stale or missing (unread file or truncated context), re-read `target_file` before patching.
+4. `did_you_mean=true` applies fuzzy matching when similarity >= 80%; if triggered, re-read `target_file` to verify exact state.
+5. **Retry failed calls without resending payloads**: Every failed `patch_file` or `write_file` call returns `run_id` (plus 0-based `file_index` / `replacement_index` on batch or multi-hunk errors). Pass `"retry_run_id": "<run_id>"` with only changed fields, `null` to clear a stashed field, or 0-based `"index"` inside `files` / `replacements`.
 
 ## Parameters
 
@@ -96,6 +94,17 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
   "skip_unmatched": true
 }}
 ```
+
+### 5. Retry a failed batch call (override one hunk and clear a stashed constraint)
+```json
+{{
+  "retry_run_id": "<run_id>",
+  "line_filter": null,
+  "files": [
+    {{ "index": 1, "replacements": [{{ "index": 1, "search_content": "exact_line_from_error" }}] }}
+  ]
+}}
+```
 """
 
     file_types = file_type if isinstance(file_type, list) else [file_type]
@@ -109,7 +118,7 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 - **Equality**: MUST USE strict equality (`===` / `!==`). NEVER use loose equality (`==` / `!=`).
 - **Lookups**: MUST USE `Set.has()` over `Array.includes()` for searching large collections.
 - **Types**: NEVER use `any` in TypeScript unless explicitly migrating legacy code. MUST define interfaces/types.
-- **Dead Code**: NEVER delete unused functions/methods without running impact analysis (`gitnexus_impact` or `find_references`). Dynamic callers (e.g., IPC events) may break.
+- **Dead Code**: NEVER delete unused functions/methods without running reference/impact analysis. Dynamic callers (e.g., IPC events) may break.
 """
         elif ft == "html_css":
             base_guide += """

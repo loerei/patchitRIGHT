@@ -85,11 +85,6 @@ _WRITE_SLICE_PROPERTIES: dict[str, Any] = {
 }
 
 _PATCH_OP_PROPERTIES: dict[str, Any] = {
-    "index": {
-        "type": "integer",
-        "minimum": 0,
-        "description": _INDEX_PROP_DESC,
-    },
     "search_content": {
         "type": "string",
         "description": "Exact block to match uniquely in scope unless allow_multiple=true or expected_occurrences > 1.",
@@ -163,7 +158,14 @@ _PATCH_OP_PROPERTIES: dict[str, Any] = {
 
 _PATCH_OP_DEF: dict[str, Any] = {
     "type": "object",
-    "properties": _make_nullable_properties(_PATCH_OP_PROPERTIES, exclude=frozenset({"index"})),
+    "properties": {
+        "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": _INDEX_PROP_DESC,
+        },
+        **_make_nullable_properties(_PATCH_OP_PROPERTIES),
+    },
 }
 
 _FILE_LEVEL_EXTRAS: dict[str, Any] = {
@@ -372,7 +374,7 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
 
     patch_file_properties = _make_nullable_properties(
         patch_file_properties,
-        exclude=frozenset({"retry_run_id", "index"}),
+        exclude=frozenset({"retry_run_id"}),
     )
     write_file_properties = _make_nullable_properties(
         write_file_properties,
@@ -385,7 +387,8 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
             description=(
                 "Edit one file, broadcast across target_files/target_glob, or run mixed atomic patch/write/delete "
                 "batches via 'files'. Supports exact match, symbol_name, guarded line range, unified diff, "
-                "expected_occurrences, and source_file slice payloads."
+                "expected_occurrences, and source_file slice payloads. "
+                "On failure, pass returned run_id as retry_run_id with changed fields only."
             ),
             inputSchema={
                 "type": "object",
@@ -405,7 +408,8 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
             description=(
                 "Create or overwrite a file from 'code_content' ('content') or workspace 'source_file' (whole-file copy/move with delete_source, "
                 "line/symbol slice with cut_source, or binary copy), or create atomic batches of files via 'files'. "
-                "For localized edits to existing code files, use patch_file instead."
+                "For localized edits to existing code files, use patch_file instead. "
+                "On failure, pass returned run_id as retry_run_id with changed fields only."
             ),
             inputSchema={
                 "type": "object",
@@ -422,9 +426,8 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
         Tool(
             name="patchitright_guide",
             description=(
-                "Return the version-current AGENTS.md / CLAUDE.md policy snippet for patchitright-mcp, "
-                "including best practices, tool descriptions, and size limitations. "
-                "Specify file_type list to get target language clean-code style rules."
+                "Return the patchitright-mcp usage guide, parameter quick-reference, and recipes. "
+                "Specify file_type to include target language clean-code rules."
             ),
             inputSchema={
                 "type": "object",
