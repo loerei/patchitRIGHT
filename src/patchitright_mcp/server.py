@@ -8,7 +8,7 @@ import json
 import os
 
 from mcp.server import Server
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, TextContent, Tool
 
 from . import __version__
 from .guide_content import generate_patchitright_guide
@@ -27,16 +27,41 @@ server = Server("patchitright-mcp")
 DEFAULT_TIMEOUT = 10.0
 
 
+def _is_show_legacy_enabled() -> bool:
+    """Return True when legacy tools and hints (e.g. apply_last_dry_run) are explicitly enabled."""
+    return os.environ.get(
+        "PATCHITRIGHT_SHOW_LEGACY",
+        os.environ.get("SHOW_LEGACY", ""),
+    ).lower() in ("true", "1", "yes")
+
+
+def _format_tool_result(res: dict) -> CallToolResult:
+    """Serialize a tool result dict to compact JSON with MCP protocol isError flag."""
+    is_error = res.get("success") is False or ("error" in res and not res.get("success"))
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(res, separators=(",", ":")))],
+        isError=is_error,
+    )
+
+
+def _format_text_error(msg: str) -> CallToolResult:
+    """Return a plain-text MCP tool error result with isError=True."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=msg)],
+        isError=True,
+    )
+
+
 @server.list_tools()
 async def list_tools() -> list[Tool]:
     """List all available tools."""
     expose_bypass = os.environ.get("PATCHITRIGHT_EXPOSE_BYPASS_VALIDATION", "").lower() in ("true", "1", "yes")
-    show_legacy = os.environ.get("PATCHITRIGHT_SHOW_LEGACY", os.environ.get("SHOW_LEGACY", "")).lower() in ("true", "1", "yes")
+    show_legacy = _is_show_legacy_enabled()
     return get_tool_schemas(expose_bypass=expose_bypass, show_legacy=show_legacy)
 
 
 @server.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+async def call_tool(name: str, arguments: dict) -> CallToolResult:
     """Execute the requested tool."""
     if name not in ("patch_file", "batch_patch_files", "apply_last_dry_run", "write_file", "patchitright_guide"):
         raise ValueError(f"Unknown tool: {name}")
@@ -45,10 +70,13 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         file_type = arguments.get("file_type")
         if not isinstance(file_type, list):
             file_type = [file_type] if file_type else ["general"]
-        return [TextContent(type="text", text=json.dumps({
-            "version": __version__,
-            "content": generate_patchitright_guide(__version__, file_type),
-        }, indent=2))]
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps({
+                "version": __version__,
+                "content": generate_patchitright_guide(__version__, file_type),
+            }, separators=(",", ":")))],
+            isError=False,
+        )
 
     try:
         set_timeout = arguments.get("set_timeout")
@@ -94,9 +122,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 )
             }
         }
-        return [TextContent(type="text", text=json.dumps(error_report, indent=2))]
+        return _format_tool_result(error_report)
     except Exception as e:
-        return [TextContent(type="text", text=f"Error executing {name}: {e!s}")]
+        return _format_text_error(f"Error executing {name}: {e!s}")
 
 
 def _coerce_opt_int(val: object) -> object:
@@ -155,7 +183,7 @@ def _build_shared_op_kwargs(arguments: dict) -> dict:
     return op_kwargs
 
 
-def _execute_write_file(arguments: dict) -> list[TextContent]:
+def _execute_write_file(arguments: dict) -> CallToolResult:
     files = arguments.get("files")
     target_file = arguments.get("target_file") or arguments.get("path") or arguments.get("file_path")
     code_content = arguments.get("code_content")
@@ -165,9 +193,9 @@ def _execute_write_file(arguments: dict) -> list[TextContent]:
     allow_overwrite = bool(arguments.get("allow_overwrite", arguments.get("overwrite", False)))
 
     if not files and not target_file:
-        return [TextContent(type="text", text="Error: target_file is required.")]
+        return _format_text_error("Error: target_file is required.")
     if not files and code_content is None and not source_file:
-        return [TextContent(type="text", text="Error: Either code_content or source_file is required.")]
+        return _format_text_error("Error: Either code_content or source_file is required.")
 
     op_kwargs = _build_shared_op_kwargs(arguments)
     op_kwargs.pop("source_file", None)
@@ -179,21 +207,21 @@ def _execute_write_file(arguments: dict) -> list[TextContent]:
         files=files,
         **op_kwargs,
     )
-    return [TextContent(type="text", text=json.dumps(res, indent=2))]
+    return _format_tool_result(res)
 
 
-def _execute_apply_last_dry_run(arguments: dict) -> list[TextContent]:
+def _execute_apply_last_dry_run(arguments: dict) -> CallToolResult:
     run_id = arguments.get("run_id")
     if not run_id:
-        return [TextContent(type="text", text="Error: run_id is required for apply_last_dry_run.")]
+        return _format_text_error("Error: run_id is required for apply_last_dry_run.")
     res = apply_last_dry_run(run_id=run_id)
-    return [TextContent(type="text", text=json.dumps(res, indent=2))]
+    return _format_tool_result(res)
 
 
-def _execute_batch_patch_files(arguments: dict) -> list[TextContent]:
+def _execute_batch_patch_files(arguments: dict) -> CallToolResult:
     patches = arguments.get("patches")
     if not patches:
-        return [TextContent(type="text", text="Error: patches array is required for batch_patch_files.")]
+        return _format_text_error("Error: patches array is required for batch_patch_files.")
     dry_run = bool(arguments.get("dry_run", False))
     bypass_validation = bool(arguments.get("bypass_validation", False))
 
@@ -202,17 +230,17 @@ def _execute_batch_patch_files(arguments: dict) -> list[TextContent]:
         dry_run=dry_run,
         bypass_validation=bypass_validation,
     )
-    return [TextContent(type="text", text=json.dumps(res, indent=2))]
+    return _format_tool_result(res)
 
 
-def _execute_patch_file(arguments: dict) -> list[TextContent]:
+def _execute_patch_file(arguments: dict) -> CallToolResult:
     files = arguments.get("files")
     target_file = arguments.get("target_file")
     target_files = arguments.get("target_files")
     target_glob = arguments.get("target_glob")
 
     if files is None and not target_file and not target_files and not target_glob:
-        return [TextContent(type="text", text="Error: Either 'target_file', 'target_files', 'target_glob', or 'files' is required.")]
+        return _format_text_error("Error: Either 'target_file', 'target_files', 'target_glob', or 'files' is required.")
 
     op_kwargs = _build_shared_op_kwargs(arguments)
     has_replacement_payload = op_kwargs["replace_content"] is not None or bool(op_kwargs["source_file"])
@@ -228,7 +256,7 @@ def _execute_patch_file(arguments: dict) -> list[TextContent]:
     if files is None:
         if op_kwargs["symbol_scope"] in ("full", "body"):
             if not op_kwargs["symbol_name"] or not has_replacement_payload:
-                return [TextContent(type="text", text="Error: Both symbol_name and replace_content (or source_file) are required when symbol_scope is 'full' or 'body'.")]
+                return _format_text_error("Error: Both symbol_name and replace_content (or source_file) are required when symbol_scope is 'full' or 'body'.")
         elif (
             op_kwargs["patch_content"] is None
             and op_kwargs["replacements"] is None
@@ -236,7 +264,7 @@ def _execute_patch_file(arguments: dict) -> list[TextContent]:
             and not has_guarded_range
             and (op_kwargs["search_content"] is None or not has_replacement_payload)
         ):
-            return [TextContent(type="text", text="Error: Either replacements, patch_content, insert_content, guarded start_line/end_line, OR search_content with replace_content/source_file are required.")]
+            return _format_text_error("Error: Either replacements, patch_content, insert_content, guarded start_line/end_line, OR search_content with replace_content/source_file are required.")
 
     res = patch_file(
         target_file=target_file,
@@ -247,7 +275,7 @@ def _execute_patch_file(arguments: dict) -> list[TextContent]:
         **op_kwargs,
     )
 
-    return [TextContent(type="text", text=json.dumps(res, indent=2))]
+    return _format_tool_result(res)
 
 
 def main() -> None:

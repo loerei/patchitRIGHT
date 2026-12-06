@@ -206,7 +206,8 @@ class TestClassicAutoIndent:
         )
 
         assert res.get("success") is True
-        assert "automatically aligned" in res.get("message", "")
+        assert res.get("indentation_adjusted") is True
+        assert "indent_delta" in res
 
     def test_insertion_at_replacement_end_line_collision(self, tmp_path, monkeypatch):
         """Inserting at repl['end_line'] is caught as a replacement collision."""

@@ -761,7 +761,7 @@ def patch_file(  # noqa: C901 # NOSONAR
                 continue
             if multi_file_mode:
                 err_msg = err.get("error", str(err)) if isinstance(err, dict) else str(err)
-                return _create_error_response(f"Validation failed for file {tf}: {err_msg}", target_file=tf, detail=err_msg)
+                return _create_error_response(f"Validation failed for file {tf}: {err_msg}", target_file=tf)
             return _create_error_response(err, target_file=tf)
 
         original_contents[str(target_path)] = file_content

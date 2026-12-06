@@ -32,8 +32,9 @@ def test_write_file_new(temp_workspace):
     res = write_file(target_file=target, code_content=code, allow_overwrite=False)
     
     assert res.get("success") is True
-    assert res.get("dryRun") is False
-    assert "Successfully created" in res.get("message")
+    assert "dryRun" not in res
+    assert res.get("action") == "create"
+    assert "message" not in res
     
     # Verify file was written
     target_path = temp_workspace / target
@@ -61,7 +62,8 @@ def test_write_file_existing_overwrite(temp_workspace):
     # Try writing with allow_overwrite
     res = write_file(target_file=target, code_content="new_content", allow_overwrite=True)
     assert res.get("success") is True
-    assert "Successfully overwritten" in res.get("message")
+    assert res.get("action") == "overwrite"
+    assert "message" not in res
     assert target_path.read_text(encoding="utf-8") == "new_content"
 
 
@@ -105,7 +107,9 @@ def test_write_file_dry_run_and_apply(temp_workspace):
     res = write_file(target_file=target, code_content=code, allow_overwrite=False, dry_run=True)
     assert res.get("success") is True
     assert res.get("dryRun") is True
-    assert "Preview of creating new file" in res.get("message")
+    assert res.get("action") == "create"
+    assert "+x = 42" in res.get("diff_content", "")
+    assert "message" not in res
     assert "run_id" in res
     
     target_path = temp_workspace / target

@@ -300,7 +300,8 @@ async def test_mcp_call_tool_end_to_end_extensions(tmp_path, monkeypatch):
         "replace_content": "VER = 'v2'",
         "expected_occurrences": 1,
     })
-    patch_payload = json.loads(raw_patch[0].text)
+    patch_payload = json.loads(raw_patch.content[0].text)
+    assert raw_patch.isError is False
     assert patch_payload["success"] is True
     assert (tmp_path / "src" / "one.py").read_text() == "VER = 'v2'\n"
     assert (tmp_path / "src" / "two.py").read_text() == "VER = 'v2'\n"
@@ -312,11 +313,13 @@ async def test_mcp_call_tool_end_to_end_extensions(tmp_path, monkeypatch):
         "source_end_line": 1,
         "dry_run": True,
     })
-    write_payload = json.loads(raw_write[0].text)
+    assert raw_write.isError is False
+    write_payload = json.loads(raw_write.content[0].text)
     assert write_payload["success"] is True
     assert write_payload["dryRun"] is True
 
     raw_apply = await call_tool("apply_last_dry_run", {"run_id": write_payload["run_id"]})
-    apply_payload = json.loads(raw_apply[0].text)
+    assert raw_apply.isError is False
+    apply_payload = json.loads(raw_apply.content[0].text)
     assert apply_payload["success"] is True
     assert (tmp_path / "src" / "extracted.py").read_text() == "VER = 'v2'\n"

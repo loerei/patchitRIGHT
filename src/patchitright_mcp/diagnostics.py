@@ -20,11 +20,8 @@ def _create_error_response(
             base_err["detail"] = detail
 
     base_err.update(extra_fields)
-    base_err.setdefault("target_file", tf)
-    base_err.setdefault("diff_content", None)
-    base_err.setdefault("relocated_range", None)
-    base_err.setdefault("did_you_mean_info", None)
-    base_err.setdefault("modified_files", None)
+    if tf is not None:
+        base_err.setdefault("target_file", tf)
     return base_err
 
 
@@ -48,8 +45,6 @@ def _attach_engine_flags(res: dict, pf: dict) -> dict:
                 "start_line": getattr(eng, "relocated_start_line", 1),
                 "end_line": getattr(eng, "relocated_end_line", 1),
             }
-        else:
-            res.setdefault("relocated_range", None)
 
         if getattr(eng, "is_did_you_mean_applied", False):
             res["is_did_you_mean_applied"] = True
@@ -59,11 +54,6 @@ def _attach_engine_flags(res: dict, pf: dict) -> dict:
                 "start_line": getattr(eng, "did_you_mean_start_line", None),
                 "end_line": getattr(eng, "did_you_mean_end_line", None),
             }
-        else:
-            res.setdefault("did_you_mean_info", None)
-    else:
-        res.setdefault("relocated_range", None)
-        res.setdefault("did_you_mean_info", None)
     return res
 
 
@@ -88,7 +78,6 @@ def _handle_patch_file_value_error(e: ValueError, target_file: str) -> dict:
         res["run_id"] = getattr(e, "run_id")
         from .run_cache import get_cache
         res["expires_in"] = get_cache().get_ttl()
-        res["message"] = str(e)
     return res
 
 

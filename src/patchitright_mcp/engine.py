@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from rapidfuzz import fuzz
 
 from .diff_parser import parse_unified_diff, verify_hunk_match
@@ -18,6 +20,38 @@ from .validators import ValidationService
 
 class NoMatchValueError(ValueError):
     """Raised when search_content matches 0 occurrences in target scope."""
+
+
+def _is_show_legacy_enabled() -> bool:
+    """Return True when legacy tools and hints (e.g. apply_last_dry_run) are explicitly enabled."""
+    return os.environ.get(
+        "PATCHITRIGHT_SHOW_LEGACY",
+        os.environ.get("SHOW_LEGACY", ""),
+    ).lower() in ("true", "1", "yes")
+
+
+def _truncate_suggestion_preview(
+    text: str,
+    max_lines: int = 16,
+    max_chars: int = 1200,
+) -> str:
+    """Cap 'Did you mean' suggestion snippets so mismatches stay bounded and inline."""
+    lines = text.splitlines()
+    if len(lines) <= max_lines and len(text) <= max_chars:
+        return text
+
+    if len(lines) > max_lines:
+        head = lines[:6]
+        tail = lines[-6:]
+        omitted = len(lines) - 12
+        preview = "\n".join(head) + f"\n... ({omitted} lines omitted) ...\n" + "\n".join(tail)
+    else:
+        preview = text
+
+    if len(preview) > max_chars:
+        suffix = "\n... (truncated)"
+        preview = preview[: max(0, max_chars - len(suffix))].rstrip() + suffix
+    return preview
 
 
 class PatchEngine:
@@ -530,39 +564,41 @@ class PatchEngine:
         suggestion = self._find_closest_match(start_idx, end_idx, norm_search)
         if suggestion:
             s_start, s_end, s_text, s_ratio = suggestion
-            err_msg += f"\n\nDid you mean (lines {s_start} to {s_end}, similarity {round(s_ratio * 100)}%):\n{s_text}"
+            s_preview = _truncate_suggestion_preview(s_text)
+            err_msg += f"\n\nDid you mean (lines {s_start} to {s_end}, similarity {round(s_ratio * 100)}%):\n{s_preview}"
             reasons = self._detect_mismatch_reason(s_text, norm_search)
             for r in reasons:
                 err_msg += f"\n*Note:* {r}."
 
-            try:
-                s_indent = s_text[: len(s_text) - len(s_text.lstrip())]
-                s_replace = s_indent + norm_replace if s_indent and not norm_replace.startswith(s_indent) else norm_replace
-                suggested_patched_slice = self._apply_replacement_logic(target_slice, s_text, s_replace)
-                before_part = "\n".join(self.file_lines[:start_idx]) + "\n" if start_idx > 0 else ""
-                after_part = "\n" + "\n".join(self.file_lines[end_idx + 1 :]) if end_idx < len(self.file_lines) - 1 else ""
-                suggested_patched = before_part + suggested_patched_slice + after_part
-                if self.is_crlf:
-                    suggested_patched = suggested_patched.replace("\n", "\r\n")
+            if _is_show_legacy_enabled():
+                try:
+                    s_indent = s_text[: len(s_text) - len(s_text.lstrip())]
+                    s_replace = s_indent + norm_replace if s_indent and not norm_replace.startswith(s_indent) else norm_replace
+                    suggested_patched_slice = self._apply_replacement_logic(target_slice, s_text, s_replace)
+                    before_part = "\n".join(self.file_lines[:start_idx]) + "\n" if start_idx > 0 else ""
+                    after_part = "\n" + "\n".join(self.file_lines[end_idx + 1 :]) if end_idx < len(self.file_lines) - 1 else ""
+                    suggested_patched = before_part + suggested_patched_slice + after_part
+                    if self.is_crlf:
+                        suggested_patched = suggested_patched.replace("\n", "\r\n")
 
-                from pathlib import Path
+                    from pathlib import Path
 
-                from .run_cache import get_cache
-                cache = get_cache()
-                run_id = cache.store(
-                    entries=[{"target_path": Path(self.filename), "patched_content": suggested_patched}],
-                    original_contents={self.filename: self.file_content}
-                )
-                err_msg += f"\n\nTo apply this suggestion, run apply_last_dry_run with run_id '{run_id}'."
-                ve = NoMatchValueError(err_msg)
-                ve.run_id = run_id
-                raise ve
-            except NoMatchValueError:
-                raise
-            except ValueError:
-                raise
-            except Exception:
-                pass
+                    from .run_cache import get_cache
+                    cache = get_cache()
+                    run_id = cache.store(
+                        entries=[{"target_path": Path(self.filename), "patched_content": suggested_patched}],
+                        original_contents={self.filename: self.file_content}
+                    )
+                    err_msg += f"\n\nTo apply this suggestion, run apply_last_dry_run with run_id '{run_id}'."
+                    ve = NoMatchValueError(err_msg)
+                    ve.run_id = run_id
+                    raise ve
+                except NoMatchValueError:
+                    raise
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
         raise NoMatchValueError(err_msg)
 
     def _assert_line_filter(
@@ -644,7 +680,8 @@ class PatchEngine:
         if suggestion:
             s_line, s_ratio = suggestion
             s_text = "\n".join(file_lines[s_line - 1 : s_line - 1 + len(expected_old_lines)])
-            err_msg += f"\n\nDid you mean (line {s_line}, similarity {round(s_ratio * 100)}%):\n{s_text}"
+            s_preview = _truncate_suggestion_preview(s_text)
+            err_msg += f"\n\nDid you mean (line {s_line}, similarity {round(s_ratio * 100)}%):\n{s_preview}"
             reasons = self._detect_mismatch_reason(s_text, "\n".join(expected_old_lines))
             for r in reasons:
                 err_msg += f"\n*Note:* {r}."

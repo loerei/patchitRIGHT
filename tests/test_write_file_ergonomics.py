@@ -74,7 +74,8 @@ def test_server_execute_write_file_aliases(tmp_path: Path, monkeypatch: pytest.M
     # Call _execute_write_file with path and content
     args = {"path": "server_alias.txt", "content": "server content"}
     contents = _execute_write_file(args)
-    assert len(contents) == 1
+    assert contents.isError is False
+    assert len(contents.content) == 1
     assert (tmp_path / "server_alias.txt").read_text(encoding="utf-8") == "server content"
 
     # Call _execute_write_file with files
@@ -85,7 +86,8 @@ def test_server_execute_write_file_aliases(tmp_path: Path, monkeypatch: pytest.M
         ]
     }
     contents_batch = _execute_write_file(batch_args)
-    assert len(contents_batch) == 1
+    assert contents_batch.isError is False
+    assert len(contents_batch.content) == 1
     assert (tmp_path / "batch_server_1.txt").read_text(encoding="utf-8") == "b1"
     assert (tmp_path / "batch_server_2.txt").read_text(encoding="utf-8") == "b2"
 
