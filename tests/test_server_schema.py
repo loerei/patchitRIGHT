@@ -226,6 +226,10 @@ async def test_retry_run_id_and_index_schemas():
 
     assert patch_schema["properties"]["retry_run_id"]["type"] == "string"
     assert write_schema["properties"]["retry_run_id"]["type"] == "string"
+    assert "index" not in patch_schema["properties"]
+    assert "index" not in write_schema["properties"]
+    assert "retry_run_id" in tools["patch_file"].description
+    assert "retry_run_id" in tools["write_file"].description
     assert {"required": ["retry_run_id"]} in patch_schema["anyOf"]
     assert {"required": ["retry_run_id"]} in write_schema["anyOf"]
 
