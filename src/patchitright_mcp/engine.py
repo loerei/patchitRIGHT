@@ -555,7 +555,7 @@ class PatchEngine:
     def _handle_missing_match(
         self, start_idx: int, end_idx: int, norm_search: str, norm_replace: str, target_slice: str, symbol_name: str | None
     ) -> None:
-        first_lines = "\n".join(norm_search.split("\n")[:3])
+        first_lines = _truncate_suggestion_preview("\n".join(norm_search.split("\n")[:3]), max_lines=3)
         err_msg = f"Error: Search content not found inside the specified scope (lines {start_idx + 1} to {end_idx + 1})!\nFirst 3 lines of search block:\n{first_lines}"
         if symbol_name:
             err_msg += f"\nAST Scope: Symbol '{symbol_name}' at lines {start_idx + 1}-{end_idx + 1}"
@@ -669,7 +669,7 @@ class PatchEngine:
     def _handle_mismatched_hunk(
         self, hunk: dict, hunk_index: int, expected_pos: int, offset: int, expected_old_lines: list[str], file_lines: list[str]
     ) -> None:
-        first_few_old = "\n".join(expected_old_lines[:3])
+        first_few_old = _truncate_suggestion_preview("\n".join(expected_old_lines[:3]), max_lines=3)
         err_msg = (
             f"Error: Unified Diff hunk #{hunk_index} failed to match strictly at line {hunk['old_start']} "
             f"(adjusted to line {expected_pos + 1} with cumulative offset {offset})!\n"

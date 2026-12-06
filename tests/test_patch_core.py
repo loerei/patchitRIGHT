@@ -1027,6 +1027,7 @@ class TestSymbolScopeCore:
             replace_content="modified line 2",
             dry_run=False
         )
+        assert res_live["success"] is True
         assert res_live["target_file"] == "app.py"
         assert "dryRun" not in res_live
         assert "diff_content" not in res_live
@@ -1034,6 +1035,7 @@ class TestSymbolScopeCore:
         assert "did_you_mean_info" not in res_live
         assert "modified_files" not in res_live
         assert "message" not in res_live
+        assert "modified line 2" in app_file.read_text()
 
 
     def test_replacements_pipeline_syntax_validation_error(self, tmp_path, monkeypatch):
