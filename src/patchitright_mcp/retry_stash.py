@@ -33,6 +33,22 @@ class RetryStashEntry:
     arguments: dict[str, Any]
     size_bytes: int
     created_at: float = field(default_factory=time.monotonic)
+    in_use: bool = False
+    pending_done: Optional[threading.Event] = None
+
+
+_cancel_local = threading.local()
+
+
+def set_current_cancel_event(event: Optional[threading.Event]) -> None:
+    """Bind or clear the timeout cancellation event for the current worker thread."""
+    _cancel_local.cancel_event = event
+
+
+def is_current_op_cancelled() -> bool:
+    """Return True if the current worker thread's operation has timed out."""
+    event: Optional[threading.Event] = getattr(_cancel_local, "cancel_event", None)
+    return bool(event is not None and event.is_set())
 
 
 class RetryStash:
@@ -70,6 +86,7 @@ class RetryStash:
         tool_name: str,
         arguments: dict[str, Any],
         run_id: Optional[str] = None,
+        pending_done: Optional[threading.Event] = None,
     ) -> Optional[str]:
         """Stash cleaned deep-copied arguments and return a run_id, or None if oversize."""
         cleaned = {
@@ -109,6 +126,8 @@ class RetryStash:
                 arguments=cleaned,
                 size_bytes=size_bytes,
                 created_at=now,
+                in_use=False,
+                pending_done=pending_done,
             )
             self._total_bytes += size_bytes
 
@@ -131,7 +150,80 @@ class RetryStash:
                 arguments=copy.deepcopy(entry.arguments),
                 size_bytes=entry.size_bytes,
                 created_at=entry.created_at,
+                in_use=entry.in_use,
+                pending_done=entry.pending_done,
             )
+
+    def claim(self, run_id: str, tool_name: str) -> tuple[Optional[RetryStashEntry], Optional[str]]:
+        """Atomically claim a stashed entry for exclusive retry execution."""
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(run_id)
+            if entry is None:
+                return None, f"Error: retry_run_id '{run_id}' not found or expired."
+            if now - entry.created_at > self._ttl:
+                self._store.pop(run_id, None)
+                self._total_bytes -= entry.size_bytes
+                return None, f"Error: retry_run_id '{run_id}' not found or expired."
+            if entry.tool_name != tool_name:
+                return (
+                    None,
+                    f"Error: retry_run_id '{run_id}' belongs to '{entry.tool_name}', not '{tool_name}'.",
+                )
+            if entry.in_use:
+                return (
+                    None,
+                    f"Error: retry_run_id '{run_id}' is already in use by another active request.",
+                )
+            entry.in_use = True
+            self._store.move_to_end(run_id)
+            return (
+                RetryStashEntry(
+                    tool_name=entry.tool_name,
+                    arguments=copy.deepcopy(entry.arguments),
+                    size_bytes=entry.size_bytes,
+                    created_at=entry.created_at,
+                    in_use=True,
+                    pending_done=entry.pending_done,
+                ),
+                None,
+            )
+
+    def release(
+        self,
+        run_id: str,
+        updated_arguments: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Release an active claim, optionally updating the stashed arguments in place."""
+        cleaned: Optional[dict[str, Any]] = None
+        new_size: Optional[int] = None
+        if updated_arguments is not None:
+            cleaned = {
+                k: copy.deepcopy(v)
+                for k, v in updated_arguments.items()
+                if k not in _STRIPPED_STASH_KEYS
+            }
+            new_size = len(
+                json.dumps(cleaned, separators=(",", ":"), default=str).encode("utf-8")
+            )
+
+        with self._lock:
+            entry = self._store.get(run_id)
+            if entry is None:
+                return
+            entry.in_use = False
+            entry.pending_done = None
+            if cleaned is not None and new_size is not None and new_size <= self._max_total_bytes:
+                self._total_bytes -= entry.size_bytes
+                entry.arguments = cleaned
+                entry.size_bytes = new_size
+                self._total_bytes += new_size
+                while self._store and self._total_bytes > self._max_total_bytes:
+                    oldest_key, oldest = next(iter(self._store.items()))
+                    if oldest_key == run_id:
+                        break
+                    self._store.pop(oldest_key)
+                    self._total_bytes -= oldest.size_bytes
 
     def delete(self, run_id: str) -> None:
         """Delete a stashed entry if present."""

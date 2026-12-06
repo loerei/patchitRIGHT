@@ -271,3 +271,25 @@ async def test_retry_run_id_and_index_schemas():
             instance={"retry_run_id": "a1b2c3d4", "files": [{"index": -1}]},
             schema=patch_schema,
         )
+
+    # Null field-clearing overrides pass schema validation for both tools and nested items
+    jsonschema.validate(
+        instance={
+            "retry_run_id": "a1b2c3d4",
+            "start_line": None,
+            "end_line": None,
+            "symbol_scope": None,
+            "line_filter": None,
+            "files": [{"index": 0, "start_line": None, "replacements": [{"index": 0, "end_line": None}]}],
+        },
+        schema=patch_schema,
+    )
+    jsonschema.validate(
+        instance={
+            "retry_run_id": "a1b2c3d4",
+            "allow_overwrite": None,
+            "source_file": None,
+            "files": [{"index": 0, "allow_overwrite": None}],
+        },
+        schema=write_schema,
+    )

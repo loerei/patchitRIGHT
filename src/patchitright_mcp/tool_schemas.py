@@ -7,6 +7,40 @@ from typing import Any
 
 from mcp.types import Tool
 
+_INDEX_PROP_DESC = "0-based item index for sparse retry_run_id overrides."
+
+
+def _make_nullable_schema(prop: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a JSON Schema property dict that also permits null (for retry_run_id field clearing)."""
+    out = copy.deepcopy(prop)
+    if "anyOf" in out:
+        if not any(isinstance(b, dict) and b.get("type") == "null" for b in out["anyOf"]):
+            out["anyOf"].append({"type": "null"})
+        return out
+    if "enum" in out:
+        branch: dict[str, Any] = {"enum": out.pop("enum")}
+        if "type" in out:
+            branch["type"] = out.pop("type")
+        out["anyOf"] = [branch, {"type": "null"}]
+        return out
+    prop_type = out.get("type")
+    if isinstance(prop_type, str) and prop_type != "null":
+        out["type"] = [prop_type, "null"]
+    elif isinstance(prop_type, list) and "null" not in prop_type:
+        out["type"] = [*prop_type, "null"]
+    return out
+
+
+def _make_nullable_properties(
+    props: dict[str, Any],
+    exclude: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Return a properties mapping where every non-excluded property accepts null."""
+    return {
+        k: (copy.deepcopy(v) if k in exclude else _make_nullable_schema(v))
+        for k, v in props.items()
+    }
+
 _PATCH_SLICE_PROPERTIES: dict[str, Any] = {
     "source_file": {
         "type": "string",
@@ -54,7 +88,7 @@ _PATCH_OP_PROPERTIES: dict[str, Any] = {
     "index": {
         "type": "integer",
         "minimum": 0,
-        "description": "0-based item index for sparse retry_run_id overrides.",
+        "description": _INDEX_PROP_DESC,
     },
     "search_content": {
         "type": "string",
@@ -129,7 +163,7 @@ _PATCH_OP_PROPERTIES: dict[str, Any] = {
 
 _PATCH_OP_DEF: dict[str, Any] = {
     "type": "object",
-    "properties": copy.deepcopy(_PATCH_OP_PROPERTIES),
+    "properties": _make_nullable_properties(_PATCH_OP_PROPERTIES, exclude=frozenset({"index"})),
 }
 
 _FILE_LEVEL_EXTRAS: dict[str, Any] = {
@@ -195,20 +229,23 @@ _WRITE_CORE_PROPERTIES: dict[str, Any] = {
 _WRITE_BATCH_ITEM_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": "Accepts any top-level write_file property per file.",
-    "properties": {
-        "index": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "0-based item index for sparse retry_run_id overrides.",
+    "properties": _make_nullable_properties(
+        {
+            "index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": _INDEX_PROP_DESC,
+            },
+            "target_file": {"type": "string"},
+            "path": {"type": "string"},
+            "code_content": {"type": "string"},
+            "content": {"type": "string"},
+            "source_file": {"type": "string"},
+            "allow_overwrite": {"type": "boolean", "default": False},
+            "overwrite": {"type": "boolean", "default": False},
         },
-        "target_file": {"type": "string"},
-        "path": {"type": "string"},
-        "code_content": {"type": "string"},
-        "content": {"type": "string"},
-        "source_file": {"type": "string"},
-        "allow_overwrite": {"type": "boolean", "default": False},
-        "overwrite": {"type": "boolean", "default": False},
-    },
+        exclude=frozenset({"index"}),
+    ),
     "anyOf": [
         {"required": ["target_file"]},
         {"required": ["path"]},
@@ -220,28 +257,31 @@ _PATCH_BATCH_ITEM_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": "Accepts any top-level patch_file or write_file property per file; omitted fields inherit top-level defaults.",
     "allOf": [{"$ref": "#/$defs/PatchOp"}],
-    "properties": {
-        "index": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "0-based item index for sparse retry_run_id overrides.",
+    "properties": _make_nullable_properties(
+        {
+            "index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": _INDEX_PROP_DESC,
+            },
+            "target_file": {"type": "string"},
+            "path": {"type": "string"},
+            "action": {
+                "type": "string",
+                "enum": ["patch", "write", "delete"],
+                "default": "patch",
+            },
+            "code_content": {"type": "string"},
+            "content": {"type": "string"},
+            "allow_overwrite": {"type": "boolean", "default": False},
+            "overwrite": {"type": "boolean", "default": False},
+            "replacements": {
+                "type": "array",
+                "items": {"$ref": "#/$defs/PatchOp"},
+            },
         },
-        "target_file": {"type": "string"},
-        "path": {"type": "string"},
-        "action": {
-            "type": "string",
-            "enum": ["patch", "write", "delete"],
-            "default": "patch",
-        },
-        "code_content": {"type": "string"},
-        "content": {"type": "string"},
-        "allow_overwrite": {"type": "boolean", "default": False},
-        "overwrite": {"type": "boolean", "default": False},
-        "replacements": {
-            "type": "array",
-            "items": {"$ref": "#/$defs/PatchOp"},
-        },
-    },
+        exclude=frozenset({"index", "action"}),
+    ),
     "anyOf": [
         {"required": ["target_file"]},
         {"required": ["path"]},
@@ -329,6 +369,15 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
             "description": "Validate and cache preview without writing to disk.",
             "default": False,
         }
+
+    patch_file_properties = _make_nullable_properties(
+        patch_file_properties,
+        exclude=frozenset({"retry_run_id", "index"}),
+    )
+    write_file_properties = _make_nullable_properties(
+        write_file_properties,
+        exclude=frozenset({"retry_run_id"}),
+    )
 
     tools = [
         Tool(

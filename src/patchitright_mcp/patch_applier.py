@@ -326,7 +326,7 @@ def _process_single_file_in_memory(
                 "line": e.line,
                 "column": e.column,
             }
-            if current_orig_idx is not None:
+            if len(sorted_resolved_items) == 1 and current_orig_idx is not None:
                 err_payload["replacement_index"] = current_orig_idx
             return "", 0, [], "", err_payload, None
         except NoMatchValueError as e:

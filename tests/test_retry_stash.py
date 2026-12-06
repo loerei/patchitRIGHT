@@ -78,13 +78,21 @@ def test_retry_stash_max_total_bytes_eviction_and_oversize_skip():
     assert oversize_id is None
 
     id1 = stash.store("write_file", {"code_content": "a" * 50})
+    assert id1 is not None
     id2 = stash.store("write_file", {"code_content": "b" * 50})
-    assert id1 is not None and id2 is not None
-    # Both fit or oldest evicted; adding a third must evict oldest to stay <= 120 bytes
+    assert id2 is not None
+    # Each entry is ~71 bytes so id2 evicts id1 to stay <= 120 bytes
+    assert stash.get(id1) is None
+    assert stash.get(id2) is not None
+    assert stash._total_bytes <= 120
+
+    # Adding a third entry must evict id2 to stay <= 120 bytes
     id3 = stash.store("write_file", {"code_content": "c" * 50})
     assert id3 is not None
     assert stash.get(id1) is None
+    assert stash.get(id2) is None
     assert stash.get(id3) is not None
+    assert stash._total_bytes <= 120
 
 
 def test_retry_stash_monotonic_ttl_expiry(monkeypatch):
@@ -652,3 +660,208 @@ async def test_e2e_retry_run_id_error_cases(tmp_path, monkeypatch):
     d_expired = json.loads(res_expired.content[0].text)
     assert "not found or expired" in d_expired["error"]
     assert "run_id" not in d_expired
+
+
+@pytest.mark.asyncio
+async def test_e2e_concurrent_retries_are_serialized_atomically(tmp_path):
+    """Two concurrent retries using the same retry_run_id cannot both execute."""
+    import asyncio
+    import json
+    from unittest.mock import patch
+    from patchitright_mcp.server import _execute_patch_file, call_tool
+
+    target = tmp_path / "concurrent.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    res_fail = await call_tool(
+        "patch_file",
+        {"target_file": str(target), "search_content": "nope", "replace_content": "x = 2"},
+    )
+    run_id = json.loads(res_fail.content[0].text)["run_id"]
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_exec(args):
+        entered.set()
+        release.wait(timeout=2.0)
+        return _execute_patch_file(args)
+
+    with patch("patchitright_mcp.server._execute_patch_file", side_effect=gated_exec):
+        task1 = asyncio.create_task(
+            call_tool("patch_file", {"retry_run_id": run_id, "search_content": "x = 1", "replace_content": "x = 10"})
+        )
+        # Wait until task1 has claimed run_id and entered worker
+        await asyncio.to_thread(entered.wait, 2.0)
+        res2 = await call_tool(
+            "patch_file",
+            {"retry_run_id": run_id, "search_content": "x = 1", "replace_content": "x = 20"},
+        )
+        release.set()
+        res1 = await task1
+
+    assert res1.isError is False
+    assert res2.isError is True
+    assert "already in use" in json.loads(res2.content[0].text)["error"]
+    assert target.read_text(encoding="utf-8") == "x = 10\n"
+
+
+@pytest.mark.asyncio
+async def test_e2e_failed_retry_invalidates_previous_run_id(tmp_path):
+    """When a retry fails and issues a new run_id, the previous run_id is invalidated."""
+    import json
+    from patchitright_mcp.server import call_tool
+
+    target = tmp_path / "chain.py"
+    target.write_text("val = 1\n", encoding="utf-8")
+
+    r1 = await call_tool(
+        "patch_file",
+        {"target_file": str(target), "search_content": "bad1", "replace_content": "val = 2"},
+    )
+    id1 = json.loads(r1.content[0].text)["run_id"]
+
+    r2 = await call_tool("patch_file", {"retry_run_id": id1, "search_content": "bad2"})
+    assert r2.isError is True
+    id2 = json.loads(r2.content[0].text)["run_id"]
+    assert id2 != id1
+
+    # Old id1 must no longer be usable
+    r_stale = await call_tool("patch_file", {"retry_run_id": id1, "search_content": "val = 1"})
+    assert r_stale.isError is True
+    assert "not found or expired" in json.loads(r_stale.content[0].text)["error"]
+
+    # New id2 still works
+    r3 = await call_tool("patch_file", {"retry_run_id": id2, "search_content": "val = 1"})
+    assert r3.isError is False
+    assert target.read_text(encoding="utf-8") == "val = 2\n"
+
+
+@pytest.mark.asyncio
+async def test_e2e_dry_run_retry_preserves_stash_entry(tmp_path):
+    """A successful dry_run retry keeps the stash entry so the caller can revise or apply it."""
+    import json
+    from patchitright_mcp.server import call_tool
+
+    target = tmp_path / "preview.py"
+    target.write_text("val = 1\n", encoding="utf-8")
+
+    r_fail = await call_tool(
+        "patch_file",
+        {"target_file": str(target), "search_content": "wrong", "replace_content": "val = 2"},
+    )
+    rid = json.loads(r_fail.content[0].text)["run_id"]
+
+    # Preview via dry_run=True
+    r_preview = await call_tool(
+        "patch_file",
+        {"retry_run_id": rid, "search_content": "val = 1", "dry_run": True},
+    )
+    assert r_preview.isError is False
+    assert json.loads(r_preview.content[0].text)["dryRun"] is True
+    assert target.read_text(encoding="utf-8") == "val = 1\n"
+
+    # Now apply using the same rid with dry_run=False (and revised replace_content)
+    r_apply = await call_tool(
+        "patch_file",
+        {"retry_run_id": rid, "replace_content": "val = 3", "dry_run": False},
+    )
+    assert r_apply.isError is False
+    assert target.read_text(encoding="utf-8") == "val = 3\n"
+
+
+@pytest.mark.asyncio
+async def test_e2e_exception_in_execution_stashes_retry_run_id(tmp_path):
+    """Exceptions raised during patch_file/write_file execution return JSON with run_id."""
+    import json
+    from unittest.mock import patch
+    from patchitright_mcp.server import call_tool
+
+    target = tmp_path / "boom.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    with patch("patchitright_mcp.server.patch_file", side_effect=RuntimeError("disk hiccup")):
+        res = await call_tool(
+            "patch_file",
+            {"target_file": str(target), "search_content": "x = 1", "replace_content": "x = 2"},
+        )
+    assert res.isError is True
+    data = json.loads(res.content[0].text)
+    assert "disk hiccup" in data["error"]
+    rid = data["run_id"]
+    assert isinstance(rid, str)
+
+    # Retrying with rid succeeds without resending payload
+    res_ok = await call_tool("patch_file", {"retry_run_id": rid})
+    assert res_ok.isError is False
+    assert target.read_text(encoding="utf-8") == "x = 2\n"
+
+
+@pytest.mark.asyncio
+async def test_e2e_error_indices_for_duplicates_broadcast_collisions_and_multihunk_syntax(tmp_path):
+    """Per-file and per-hunk indices are accurate for duplicates, target_files, collisions, and syntax errors."""
+    import json
+    from patchitright_mcp.server import call_tool
+
+    f1 = tmp_path / "f1.py"
+    f2 = tmp_path / "f2.py"
+    f1.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+    f2.write_text("x = 10\n", encoding="utf-8")
+
+    # 1. Duplicate resolved path reports file_index=1
+    r_dup = await call_tool(
+        "patch_file",
+        {
+            "files": [
+                {"target_file": str(f1), "search_content": "a = 1", "replace_content": "a = 2"},
+                {"target_file": str(f1), "search_content": "b = 2", "replace_content": "b = 3"},
+            ]
+        },
+    )
+    assert r_dup.isError is True
+    d_dup = json.loads(r_dup.content[0].text)
+    assert d_dup["file_index"] == 1
+
+    # 2. target_files failure reports file_index=1
+    r_bcast = await call_tool(
+        "patch_file",
+        {
+            "target_files": [str(f1), str(f2)],
+            "search_content": "a = 1",
+            "replace_content": "a = 9",
+        },
+    )
+    assert r_bcast.isError is True
+    d_bcast = json.loads(r_bcast.content[0].text)
+    assert d_bcast["file_index"] == 1
+
+    # 3. Overlapping replacements report replacement_index
+    r_coll = await call_tool(
+        "patch_file",
+        {
+            "target_file": str(f1),
+            "replacements": [
+                {"start_line": 1, "end_line": 2, "start_anchor": "a = 1", "replace_content": "a = 10\nb = 20"},
+                {"start_line": 2, "end_line": 3, "start_anchor": "b = 2", "replace_content": "b = 20\nc = 30"},
+            ],
+        },
+    )
+    assert r_coll.isError is True
+    d_coll = json.loads(r_coll.content[0].text)
+    assert d_coll["replacement_index"] == 1
+
+    # 4. Multi-hunk aggregate syntax error does not misattribute replacement_index
+    r_syn = await call_tool(
+        "patch_file",
+        {
+            "target_file": str(f1),
+            "replacements": [
+                {"search_content": "a = 1", "replace_content": "a = ("},
+                {"search_content": "c = 3", "replace_content": "c = 30"},
+            ],
+        },
+    )
+    assert r_syn.isError is True
+    d_syn = json.loads(r_syn.content[0].text)
+    assert "Syntax Error" in d_syn["error"]
+    assert "replacement_index" not in d_syn

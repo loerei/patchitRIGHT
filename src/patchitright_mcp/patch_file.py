@@ -665,7 +665,7 @@ def patch_file(  # noqa: C901 # NOSONAR
         tf = item.get("target_file") or item.get("path") or item.get("file_path")
         if not tf:
             err_resp = _create_error_response("Error: 'target_file' (or 'path') is required for each item in 'files' array.")
-            if files_param is not None:
+            if multi_file_mode:
                 err_resp["file_index"] = file_idx
             return err_resp
         item["target_file"] = os.path.normpath(tf)
@@ -673,15 +673,21 @@ def patch_file(  # noqa: C901 # NOSONAR
             resolved_paths.append(workspace.resolve_safe_path(item["target_file"]))
         except Exception as e:
             err_resp = _handle_patch_file_value_error(e, item["target_file"])
-            if files_param is not None:
+            if multi_file_mode:
                 err_resp["file_index"] = file_idx
             return err_resp
 
-    norm_resolved = [os.path.normcase(str(rp)) for rp in resolved_paths]
-    if len(norm_resolved) != len(set(norm_resolved)):
-        return _create_error_response(
-            "Error: Duplicate resolved target_file paths found in 'files' batch. For multiple edits in the same file, use 'replacements' within a single item."
-        )
+    seen_resolved: dict[str, int] = {}
+    for file_idx, rp in enumerate(resolved_paths):
+        norm_rp = os.path.normcase(str(rp))
+        if norm_rp in seen_resolved:
+            extra_dup: dict[str, Any] = {"file_index": file_idx} if multi_file_mode else {}
+            return _create_error_response(
+                "Error: Duplicate resolved target_file paths found in 'files' batch. For multiple edits in the same file, use 'replacements' within a single item.",
+                target_file=file_items[file_idx].get("target_file"),
+                **extra_dup,
+            )
+        seen_resolved[norm_rp] = file_idx
 
     processed_files: list[dict[str, Any]] = []
     skipped_files: list[dict[str, str]] = []
@@ -705,7 +711,7 @@ def patch_file(  # noqa: C901 # NOSONAR
                 source_mutations=source_mutations,
             )
             if err:
-                if files_param is not None:
+                if multi_file_mode:
                     return _create_error_response(err, file_index=file_idx)
                 return err
             assert pf is not None
@@ -718,7 +724,7 @@ def patch_file(  # noqa: C901 # NOSONAR
         if action == "delete":
             pf, err = _execute_delete_item(item, target_path, tf, cwd)
             if err:
-                if files_param is not None:
+                if multi_file_mode:
                     return _create_error_response(err, file_index=file_idx)
                 return err
             assert pf is not None
@@ -732,7 +738,7 @@ def patch_file(  # noqa: C901 # NOSONAR
         file_filter = item.get("file_filter")
         file_content, file_exists, filter_err = _read_file_and_check_filters(target_path, cwd, folder_filter, file_filter)
         if filter_err:
-            if files_param is not None:
+            if multi_file_mode:
                 return _create_error_response(filter_err, target_file=tf, file_index=file_idx)
             return _create_error_response(filter_err, target_file=tf)
 
@@ -741,7 +747,7 @@ def patch_file(  # noqa: C901 # NOSONAR
             "old_start=0" in item_patch_content or "@@ -0,0" in item_patch_content or "@@ -0 " in item_patch_content
         )
         if not file_exists and not is_creation_diff:
-            extra_nf = {"file_index": file_idx} if files_param is not None else {}
+            extra_nf = {"file_index": file_idx} if multi_file_mode else {}
             return _create_error_response(
                 f"Target file not found at {target_path}. Use write_file to create new files or supply a valid patch_content creation diff.",
                 target_file=tf,
@@ -758,7 +764,7 @@ def patch_file(  # noqa: C901 # NOSONAR
             resolve_top_source=True,
         )
         if prep_err:
-            if files_param is not None:
+            if multi_file_mode:
                 return _create_error_response(prep_err, file_index=file_idx)
             return prep_err
 
@@ -781,7 +787,7 @@ def patch_file(  # noqa: C901 # NOSONAR
                 skipped_files.append({"target_file": tf, "reason": err.get("error", "Pattern not found.")})
                 continue
             extra_coords: dict[str, Any] = {}
-            if files_param is not None:
+            if multi_file_mode:
                 extra_coords["file_index"] = file_idx
             if isinstance(err, dict) and "replacement_index" in err:
                 extra_coords["replacement_index"] = err["replacement_index"]
