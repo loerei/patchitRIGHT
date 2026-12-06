@@ -6,6 +6,9 @@ import argparse
 import asyncio
 import json
 import os
+import threading
+
+from typing import Optional
 
 from mcp.server import Server
 from mcp.types import CallToolResult, TextContent, Tool
@@ -19,12 +22,19 @@ from .patch_file import (
     run_startup_recovery,
     write_file,
 )
+from .retry_stash import (
+    get_retry_stash,
+    is_current_op_cancelled,
+    merge_retry_arguments,
+    set_current_cancel_event,
+)
 from .tool_schemas import get_tool_schemas
 
 # Create the MCP server instance
 server = Server("patchitright-mcp")
 
 DEFAULT_TIMEOUT = 10.0
+_RETRY_EXEC_CTX = threading.local()
 
 
 def _is_show_legacy_enabled() -> bool:
@@ -50,6 +60,77 @@ def _format_text_error(msg: str) -> CallToolResult:
         content=[TextContent(type="text", text=msg)],
         isError=True,
     )
+
+
+def _resolve_retry_arguments(
+    tool_name: str,
+    arguments: dict,
+) -> tuple[Optional[dict], Optional[str], Optional[threading.Event], Optional[CallToolResult]]:
+    """Atomically claim retry_run_id from the failed-call stash and merge caller overrides."""
+    if "retry_run_id" not in arguments or arguments["retry_run_id"] is None:
+        return arguments, None, None, None
+
+    raw_id = arguments["retry_run_id"]
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        return (
+            None,
+            None,
+            None,
+            _format_tool_result(
+                {"success": False, "error": "Error: 'retry_run_id' must be a non-empty string."}
+            ),
+        )
+
+    rid = raw_id.strip()
+    entry, claim_err = get_retry_stash().claim(rid, tool_name)
+    if entry is None:
+        return (
+            None,
+            None,
+            None,
+            _format_tool_result(
+                {"success": False, "error": claim_err or f"Error: retry_run_id '{rid}' not found or expired."}
+            ),
+        )
+
+    try:
+        merged = merge_retry_arguments(entry.arguments, arguments)
+    except ValueError as exc:
+        get_retry_stash().release(rid)
+        return (
+            None,
+            None,
+            None,
+            _format_tool_result({"success": False, "error": f"Error: {exc}"}),
+        )
+
+    return merged, rid, entry.pending_done, None
+
+
+def _finalize_retryable_result(
+    tool_name: str,
+    effective_args: dict,
+    retry_run_id: Optional[str],
+    res: dict,
+) -> CallToolResult:
+    """Auto-stash failed call arguments, invalidate superseded IDs, and retain dry-run previews."""
+    is_error = res.get("success") is False or ("error" in res and not res.get("success"))
+    if is_error:
+        existing_run_id = res.get("run_id")
+        reuse_id = existing_run_id if isinstance(existing_run_id, str) and existing_run_id else None
+        new_run_id = get_retry_stash().store(tool_name, effective_args, run_id=reuse_id)
+        if retry_run_id is not None and new_run_id != retry_run_id:
+            get_retry_stash().delete(retry_run_id)
+        if new_run_id is not None:
+            res = dict(res)
+            res["run_id"] = new_run_id
+    elif retry_run_id is not None:
+        is_dry_run = bool(effective_args.get("dry_run", False)) or bool(res.get("dryRun", False))
+        if is_dry_run:
+            get_retry_stash().release(retry_run_id, updated_arguments=effective_args)
+        else:
+            get_retry_stash().delete(retry_run_id)
+    return _format_tool_result(res)
 
 
 @server.list_tools()
@@ -99,21 +180,70 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
     else:
         func = _execute_patch_file
 
+    is_retryable_tool = name in ("patch_file", "write_file")
+    effective_args: dict = arguments
+    retry_run_id: Optional[str] = None
+    pending_done: Optional[threading.Event] = None
+
+    if is_retryable_tool:
+        resolved_args, retry_run_id, pending_done, err_result = _resolve_retry_arguments(name, arguments)
+        if err_result is not None:
+            return err_result
+        assert resolved_args is not None
+        effective_args = resolved_args
+
+    cancel_event = threading.Event()
+    done_event = threading.Event()
+
+    def _run_worker() -> CallToolResult:
+        set_current_cancel_event(cancel_event)
+        if is_retryable_tool:
+            _RETRY_EXEC_CTX.active = True
+            _RETRY_EXEC_CTX.retry_run_id = retry_run_id
+        try:
+            if pending_done is not None:
+                while not pending_done.wait(0.02):
+                    if cancel_event.is_set():
+                        return _format_tool_result(
+                            {"success": False, "error": "Operation cancelled after timeout."}
+                        )
+            if cancel_event.is_set():
+                return _format_tool_result(
+                    {"success": False, "error": "Operation cancelled after timeout."}
+                )
+            return func(effective_args)
+        finally:
+            if is_retryable_tool:
+                _RETRY_EXEC_CTX.active = False
+                _RETRY_EXEC_CTX.retry_run_id = None
+            set_current_cancel_event(None)
+            done_event.set()
+
     try:
         if timeout_val is not None:
             return await asyncio.wait_for(
-                asyncio.to_thread(func, arguments),
-                timeout=timeout_val
+                asyncio.to_thread(_run_worker),
+                timeout=timeout_val,
             )
         else:
-            return await asyncio.to_thread(func, arguments)
+            return await asyncio.to_thread(_run_worker)
     except asyncio.TimeoutError:
+        cancel_event.set()
+        timeout_run_id: Optional[str] = None
+        if is_retryable_tool:
+            timeout_run_id = get_retry_stash().store(
+                name,
+                effective_args,
+                pending_done=done_event,
+            )
+            if retry_run_id is not None and timeout_run_id != retry_run_id:
+                get_retry_stash().delete(retry_run_id)
         error_report = {
             "success": False,
             "error": f"TimeoutError: Tool execution exceeded the limit of {timeout_val} seconds.",
             "details": {
                 "tool": name,
-                "target_file": arguments.get("target_file"),
+                "target_file": effective_args.get("target_file"),
                 "elapsed_seconds": timeout_val,
                 "suggestion": (
                     "The operation timed out during verification. "
@@ -122,8 +252,17 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                 )
             }
         }
+        if timeout_run_id is not None:
+            error_report["run_id"] = timeout_run_id
         return _format_tool_result(error_report)
     except Exception as e:
+        if is_retryable_tool:
+            return _finalize_retryable_result(
+                name,
+                effective_args,
+                retry_run_id,
+                {"success": False, "error": f"Error executing {name}: {e!s}"},
+            )
         return _format_text_error(f"Error executing {name}: {e!s}")
 
 
@@ -184,30 +323,62 @@ def _build_shared_op_kwargs(arguments: dict) -> dict:
 
 
 def _execute_write_file(arguments: dict) -> CallToolResult:
-    files = arguments.get("files")
-    target_file = arguments.get("target_file") or arguments.get("path") or arguments.get("file_path")
-    code_content = arguments.get("code_content")
-    if code_content is None:
-        code_content = arguments.get("content")
-    source_file = arguments.get("source_file")
-    allow_overwrite = bool(arguments.get("allow_overwrite", arguments.get("overwrite", False)))
+    if is_current_op_cancelled():
+        return _format_tool_result({"success": False, "error": "Operation cancelled after timeout."})
 
-    if not files and not target_file:
-        return _format_text_error("Error: target_file is required.")
-    if not files and code_content is None and not source_file:
-        return _format_text_error("Error: Either code_content or source_file is required.")
+    if getattr(_RETRY_EXEC_CTX, "active", False):
+        effective_args: Optional[dict] = arguments
+        retry_run_id: Optional[str] = getattr(_RETRY_EXEC_CTX, "retry_run_id", None)
+    else:
+        effective_args, retry_run_id, pending_done, err_result = _resolve_retry_arguments("write_file", arguments)
+        if err_result is not None:
+            return err_result
+        if pending_done is not None:
+            pending_done.wait()
+    assert effective_args is not None
 
-    op_kwargs = _build_shared_op_kwargs(arguments)
-    op_kwargs.pop("source_file", None)
-    res = write_file(
-        target_file=target_file,
-        code_content=code_content,
-        allow_overwrite=allow_overwrite,
-        source_file=source_file,
-        files=files,
-        **op_kwargs,
-    )
-    return _format_tool_result(res)
+    try:
+        files = effective_args.get("files")
+        target_file = effective_args.get("target_file") or effective_args.get("path") or effective_args.get("file_path")
+        code_content = effective_args.get("code_content")
+        if code_content is None:
+            code_content = effective_args.get("content")
+        source_file = effective_args.get("source_file")
+        allow_overwrite = bool(effective_args.get("allow_overwrite", effective_args.get("overwrite", False)))
+
+        if not files and not target_file:
+            return _finalize_retryable_result(
+                "write_file",
+                effective_args,
+                retry_run_id,
+                {"success": False, "error": "Error: target_file is required."},
+            )
+        if not files and code_content is None and not source_file:
+            return _finalize_retryable_result(
+                "write_file",
+                effective_args,
+                retry_run_id,
+                {"success": False, "error": "Error: Either code_content or source_file is required."},
+            )
+
+        op_kwargs = _build_shared_op_kwargs(effective_args)
+        op_kwargs.pop("source_file", None)
+        res = write_file(
+            target_file=target_file,
+            code_content=code_content,
+            allow_overwrite=allow_overwrite,
+            source_file=source_file,
+            files=files,
+            **op_kwargs,
+        )
+        return _finalize_retryable_result("write_file", effective_args, retry_run_id, res)
+    except Exception as exc:
+        return _finalize_retryable_result(
+            "write_file",
+            effective_args,
+            retry_run_id,
+            {"success": False, "error": f"Error executing write_file: {exc!s}"},
+        )
 
 
 def _execute_apply_last_dry_run(arguments: dict) -> CallToolResult:
@@ -234,48 +405,85 @@ def _execute_batch_patch_files(arguments: dict) -> CallToolResult:
 
 
 def _execute_patch_file(arguments: dict) -> CallToolResult:
-    files = arguments.get("files")
-    target_file = arguments.get("target_file")
-    target_files = arguments.get("target_files")
-    target_glob = arguments.get("target_glob")
+    if is_current_op_cancelled():
+        return _format_tool_result({"success": False, "error": "Operation cancelled after timeout."})
 
-    if files is None and not target_file and not target_files and not target_glob:
-        return _format_text_error("Error: Either 'target_file', 'target_files', 'target_glob', or 'files' is required.")
+    if getattr(_RETRY_EXEC_CTX, "active", False):
+        effective_args: Optional[dict] = arguments
+        retry_run_id: Optional[str] = getattr(_RETRY_EXEC_CTX, "retry_run_id", None)
+    else:
+        effective_args, retry_run_id, pending_done, err_result = _resolve_retry_arguments("patch_file", arguments)
+        if err_result is not None:
+            return err_result
+        if pending_done is not None:
+            pending_done.wait()
+    assert effective_args is not None
 
-    op_kwargs = _build_shared_op_kwargs(arguments)
-    has_replacement_payload = op_kwargs["replace_content"] is not None or bool(op_kwargs["source_file"])
-    has_insert_payload = op_kwargs["insert_content"] is not None or (
-        op_kwargs["insert_line"] is not None and bool(op_kwargs["source_file"])
-    )
-    has_guarded_range = (
-        op_kwargs["start_line"] is not None
-        and op_kwargs["end_line"] is not None
-        and has_replacement_payload
-    )
+    try:
+        files = effective_args.get("files")
+        target_file = effective_args.get("target_file")
+        target_files = effective_args.get("target_files")
+        target_glob = effective_args.get("target_glob")
 
-    if files is None:
-        if op_kwargs["symbol_scope"] in ("full", "body"):
-            if not op_kwargs["symbol_name"] or not has_replacement_payload:
-                return _format_text_error("Error: Both symbol_name and replace_content (or source_file) are required when symbol_scope is 'full' or 'body'.")
-        elif (
-            op_kwargs["patch_content"] is None
-            and op_kwargs["replacements"] is None
-            and not has_insert_payload
-            and not has_guarded_range
-            and (op_kwargs["search_content"] is None or not has_replacement_payload)
-        ):
-            return _format_text_error("Error: Either replacements, patch_content, insert_content, guarded start_line/end_line, OR search_content with replace_content/source_file are required.")
+        if files is None and not target_file and not target_files and not target_glob:
+            return _finalize_retryable_result(
+                "patch_file",
+                effective_args,
+                retry_run_id,
+                {"success": False, "error": "Error: Either 'target_file', 'target_files', 'target_glob', or 'files' is required."},
+            )
 
-    res = patch_file(
-        target_file=target_file,
-        target_files=target_files,
-        target_glob=target_glob,
-        files=files,
-        skip_unmatched=bool(arguments.get("skip_unmatched", False)),
-        **op_kwargs,
-    )
+        op_kwargs = _build_shared_op_kwargs(effective_args)
+        has_replacement_payload = op_kwargs["replace_content"] is not None or bool(op_kwargs["source_file"])
+        has_insert_payload = op_kwargs["insert_content"] is not None or (
+            op_kwargs["insert_line"] is not None and bool(op_kwargs["source_file"])
+        )
+        has_guarded_range = (
+            op_kwargs["start_line"] is not None
+            and op_kwargs["end_line"] is not None
+            and has_replacement_payload
+        )
 
-    return _format_tool_result(res)
+        if files is None:
+            if op_kwargs["symbol_scope"] in ("full", "body"):
+                if not op_kwargs["symbol_name"] or not has_replacement_payload:
+                    return _finalize_retryable_result(
+                        "patch_file",
+                        effective_args,
+                        retry_run_id,
+                        {"success": False, "error": "Error: Both symbol_name and replace_content (or source_file) are required when symbol_scope is 'full' or 'body'."},
+                    )
+            elif (
+                op_kwargs["patch_content"] is None
+                and op_kwargs["replacements"] is None
+                and not has_insert_payload
+                and not has_guarded_range
+                and (op_kwargs["search_content"] is None or not has_replacement_payload)
+            ):
+                return _finalize_retryable_result(
+                    "patch_file",
+                    effective_args,
+                    retry_run_id,
+                    {"success": False, "error": "Error: Either replacements, patch_content, insert_content, guarded start_line/end_line, OR search_content with replace_content/source_file are required."},
+                )
+
+        res = patch_file(
+            target_file=target_file,
+            target_files=target_files,
+            target_glob=target_glob,
+            files=files,
+            skip_unmatched=bool(effective_args.get("skip_unmatched", False)),
+            **op_kwargs,
+        )
+
+        return _finalize_retryable_result("patch_file", effective_args, retry_run_id, res)
+    except Exception as exc:
+        return _finalize_retryable_result(
+            "patch_file",
+            effective_args,
+            retry_run_id,
+            {"success": False, "error": f"Error executing patch_file: {exc!s}"},
+        )
 
 
 def main() -> None:

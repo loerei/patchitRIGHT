@@ -212,3 +212,84 @@ async def test_schemas_exclude_storage_path():
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_retry_run_id_and_index_schemas():
+    """patch_file and write_file expose retry_run_id and 0-based sparse array index."""
+    import jsonschema
+    from patchitright_mcp.server import list_tools
+
+    tools = {t.name: t for t in await list_tools()}
+    patch_schema = tools["patch_file"].inputSchema
+    write_schema = tools["write_file"].inputSchema
+
+    assert patch_schema["properties"]["retry_run_id"]["type"] == "string"
+    assert write_schema["properties"]["retry_run_id"]["type"] == "string"
+    assert {"required": ["retry_run_id"]} in patch_schema["anyOf"]
+    assert {"required": ["retry_run_id"]} in write_schema["anyOf"]
+
+    patch_op_index = patch_schema["$defs"]["PatchOp"]["properties"]["index"]
+    patch_file_item = patch_schema["properties"]["files"]["items"]
+    write_file_item = write_schema["properties"]["files"]["items"]
+
+    for index_prop in (
+        patch_op_index,
+        patch_file_item["properties"]["index"],
+        write_file_item["properties"]["index"],
+    ):
+        assert index_prop["type"] == "integer"
+        assert index_prop["minimum"] == 0
+
+    assert {"required": ["index"]} in patch_file_item["anyOf"]
+    assert {"required": ["index"]} in write_file_item["anyOf"]
+
+    # Valid sparse retry payloads pass jsonschema validation
+    jsonschema.validate(
+        instance={"retry_run_id": "a1b2c3d4", "search_content": "fixed"},
+        schema=patch_schema,
+    )
+    jsonschema.validate(
+        instance={
+            "retry_run_id": "a1b2c3d4",
+            "files": [{"index": 0, "replacements": [{"index": 1, "search_content": "fixed"}]}],
+        },
+        schema=patch_schema,
+    )
+    jsonschema.validate(
+        instance={"retry_run_id": "a1b2c3d4", "allow_overwrite": True},
+        schema=write_schema,
+    )
+    jsonschema.validate(
+        instance={"retry_run_id": "a1b2c3d4", "files": [{"index": 0, "allow_overwrite": True}]},
+        schema=write_schema,
+    )
+
+    # Negative index is rejected
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(
+            instance={"retry_run_id": "a1b2c3d4", "files": [{"index": -1}]},
+            schema=patch_schema,
+        )
+
+    # Null field-clearing overrides pass schema validation for both tools and nested items
+    jsonschema.validate(
+        instance={
+            "retry_run_id": "a1b2c3d4",
+            "start_line": None,
+            "end_line": None,
+            "symbol_scope": None,
+            "line_filter": None,
+            "files": [{"index": 0, "start_line": None, "replacements": [{"index": 0, "end_line": None}]}],
+        },
+        schema=patch_schema,
+    )
+    jsonschema.validate(
+        instance={
+            "retry_run_id": "a1b2c3d4",
+            "allow_overwrite": None,
+            "source_file": None,
+            "files": [{"index": 0, "allow_overwrite": None}],
+        },
+        schema=write_schema,
+    )

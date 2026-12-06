@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 from .diagnostics import _attach_engine_flags, _create_error_response
+from .retry_stash import is_current_op_cancelled
 from .run_cache import get_cache
 from .self_mod_safety import _commit_or_defer_transaction
 from .transaction import FileTransaction
@@ -121,6 +122,10 @@ def execute_file_plan(
     run_id_applied: Optional[str] = None,
 ) -> dict[str, Any]:
     """Execute optimistic locking, dry-run caching, or transactional commit for processed files."""
+    if is_current_op_cancelled():
+        transaction.cleanup()
+        return _create_error_response("Operation cancelled after timeout.")
+
     transaction.write_backups()
     ok, fail_path = transaction.check_optimistic_locking()
     if not ok:
@@ -195,6 +200,10 @@ def execute_file_plan(
             res["warnings"] = structured_warnings
             res["suggestions"] = structured_suggestions
         return res
+
+    if is_current_op_cancelled():
+        transaction.cleanup()
+        return _create_error_response("Operation cancelled after timeout.")
 
     commit_err = _commit_or_defer_transaction(transaction, modifications)
     if commit_err:

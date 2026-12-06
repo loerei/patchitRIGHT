@@ -137,11 +137,16 @@ def test_execute_write_file_validation(tmp_path):
     res1 = _execute_write_file({})
     assert res1.isError is True
     assert "Error: target_file is required." in res1.content[0].text
+    data1 = json.loads(res1.content[0].text)
+    assert data1["success"] is False
+    assert isinstance(data1.get("run_id"), str) and len(data1["run_id"]) == 8
 
     # 2. Missing code_content and source_file
     res2 = _execute_write_file({"target_file": str(tmp_path / "out.txt")})
     assert res2.isError is True
     assert "Error: Either code_content or source_file is required." in res2.content[0].text
+    data2 = json.loads(res2.content[0].text)
+    assert isinstance(data2.get("run_id"), str) and len(data2["run_id"]) == 8
 
     # 3. Successful write
     target = tmp_path / "out.txt"
@@ -203,6 +208,7 @@ def test_execute_patch_file_validation(tmp_path):
     res1 = _execute_patch_file({})
     assert res1.isError is True
     assert "Error: Either 'target_file', 'target_files', 'target_glob', or 'files' is required." in res1.content[0].text
+    assert isinstance(json.loads(res1.content[0].text).get("run_id"), str)
 
     # 2. Symbol scope full/body missing symbol_name or replace_content/source_file
     res2 = _execute_patch_file({
@@ -281,7 +287,7 @@ async def test_call_tool_no_match_sets_is_error_and_compact_json(tmp_path, monke
     assert data.get("no_match") is True
     assert "error" in data
     assert "message" not in data
-    assert "run_id" not in data
+    assert isinstance(data.get("run_id"), str) and len(data["run_id"]) == 8
     assert "apply_last_dry_run" not in data["error"]
     assert all(v is not None for v in data.values())
 

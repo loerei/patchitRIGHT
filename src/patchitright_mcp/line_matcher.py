@@ -68,14 +68,25 @@ def check_replacement_collisions(resolved_items: list[dict]) -> Optional[dict]:
         curr = sorted_repl[i]
         nxt = sorted_repl[i + 1]
         if curr["end_line"] >= nxt["start_line"]:
-            return {"error": f"Error: Overlapping replacements detected between lines {curr['start_line']}-{curr['end_line']} and {nxt['start_line']}-{nxt['end_line']}."}
+            err: dict = {
+                "error": f"Error: Overlapping replacements detected between lines {curr['start_line']}-{curr['end_line']} and {nxt['start_line']}-{nxt['end_line']}.",
+            }
+            orig_indices = [idx for idx in (curr.get("orig_idx"), nxt.get("orig_idx")) if idx is not None]
+            if orig_indices:
+                err["replacement_index"] = max(orig_indices)
+            return err
 
     ins_items = [x for x in resolved_items if x.get("is_insertion")]
     for ins in ins_items:
         ins_l = ins["insert_line"]
         for repl in repl_items:
             if repl["start_line"] < ins_l <= repl["end_line"]:
-                return {"error": f"Error: Cannot insert code inside an active replacement range (lines {repl['start_line']}-{repl['end_line']})."}
+                err = {
+                    "error": f"Error: Cannot insert code inside an active replacement range (lines {repl['start_line']}-{repl['end_line']}).",
+                }
+                if ins.get("orig_idx") is not None:
+                    err["replacement_index"] = ins["orig_idx"]
+                return err
     return None
 
 

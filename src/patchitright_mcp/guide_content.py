@@ -15,6 +15,7 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 4. If you don't have a clear context of the `target_file` (e.g., you haven't read it, you just hit a checkpoint/context compression), read the file again to make sure you're not hallucinating on your patches.
 5. Include `"did_you_mean": true` if you want to apply fuzzy search for `search_content`. When `did_you_mean` is triggered, it means you hallucinated somewhere, so better re-read the file.
 6. If output is redirected to `output.txt`, inspect the log file.
+7. **Retry failed calls without resending payloads**: Every failed `patch_file` or `write_file` call returns a `run_id`. Pass `"retry_run_id": "<run_id>"` with only the changed fields (pass `null` to clear a stashed field; use 0-based `"index"` inside `files` or `replacements` to patch a single item).
 
 ## Parameters
 
@@ -32,6 +33,7 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 | **Copy / extract slice / move** | `write_file(target_file, source_file, source_start_line/source_end_line or source_symbol, cut_source/delete_source)` |
 | **Fuzzy match for `search_content`** | `did_you_mean=true` |
 | **Replace all occurrences** | `allow_multiple=true` |
+| **Retry failed call (inherit payload)** | `retry_run_id`, plus changed fields (`null` clears; 0-based `index` in `files`/`replacements`) |
 
 ---
 
