@@ -12,12 +12,14 @@ The idea was simple: keep the wins from editing via scripts, without breaking fi
 
 ## How It Compares
 
-| Capability | Native Agent Tools (`edit_file`, `write_file`) | Ad-hoc Shell Scripts (`python -c`, `sed`, `node -e`) | `patchitRIGHT` |
+| Capability | Native Tools | Ad-hoc Scripts | `patchitRIGHT` |
 | :--- | :--- | :--- | :--- |
-| **How it edits** | Replaces an exact contiguous text block in one file, or writes a full file from scratch. | Runs custom one-off regexes, string splits, or line slices directly from the terminal. | Replaces by function/class name, line numbers, or text block across one or multiple files. |
-| **Ways to save output tokens** | Limited. Can replace small blocks in place, but moving or copying code requires the model to re-type every line into the tool call. | High. Can copy, slice, or generate repetitive blocks programmatically without the model re-typing code. | High. Copies or moves whole files, line ranges, or specific functions/classes directly on disk without re-typing code, and retries failed calls via `retry_run_id` without re-sending the full payload. |
-| **Editing flexibility** | Rigid on large edits. If a search block appears twice or indentation drifts slightly, the edit fails or replaces every match blindly. | Unlimited, at the cost of writing and debugging custom script logic on the fly. | Targeted. Supports replacing just a function body, guarding line numbers with text anchors, or enforcing exact match counts. |
-| **Safety against broken files** | Writes directly to disk. No check on whether the edit broke syntax; multi-file changes happen one by one with no rollback if a later edit fails. | None to unlimited. Writing safer scripts requires deeper, more complex logic, which directly diminishes the token win of a one-off patch (instead of writing code, the agent is now writing a complex script). When a script fails, the agent must either rewrite the script itself (if it failed safely) or also mend the broken source files (if it ruined them). | Checks that the code still parses cleanly before saving. Multi-file edits run as a single all-or-nothing update that rolls back if any file fails. |
+| **Edit by symbol or anchored lines** | No | Manual | Built-in |
+| **Multi-file / broadcast edits** | No | Manual | Built-in |
+| **Disk-side copy, move, slice** | No (re-type) | Yes | Yes |
+| **Retry without re-sending payload** | No | Yes | Yes |
+| **Pre-write syntax check** | No | Rarely (extra tokens) | Built-in |
+| **Atomic multi-file rollback** | No | Rarely (extra logic/risk) | Built-in |
 
 ---
 
