@@ -62,7 +62,7 @@ class PatchEngine:
         file_content: str,
         filename: str,
         bypass_validation: bool = False,
-        validator: Optional[ValidationService] = None,
+        validator: ValidationService | None = None,
     ):
         self.file_content = file_content
         self.filename = filename
@@ -158,24 +158,19 @@ class PatchEngine:
         norm_replace: str,
         auto_indent: bool = True,
     ) -> str:
-        from .body_parser import normalize_indent
+        from .body_parser import maybe_normalize_indent
 
         if self.is_did_you_mean_applied:
             # If the search content covers the full target slice (e.g. whole line/block match)
             if fuzz.ratio(target_slice.strip(), norm_search.strip()) >= 70.0:
                 if auto_indent:
-                    disk_non_empty = [l for l in target_slice.split("\n") if l.strip()]
-                    disk_base_indent = min((l[: len(l) - len(l.lstrip())] for l in disk_non_empty), key=len) if disk_non_empty else ""
-
-                    replace_non_empty = [l for l in norm_replace.split("\n") if l.strip()]
-                    replace_base_indent = min((l[: len(l) - len(l.lstrip())] for l in replace_non_empty), key=len) if replace_non_empty else ""
-
-                    if disk_base_indent != replace_base_indent:
-                        norm_replace_adjusted, adjusted, delta = normalize_indent(norm_replace, disk_base_indent)
-                        if adjusted:
-                            self.indentation_adjusted = True
-                            self.indent_delta = delta
-                            norm_replace = norm_replace_adjusted
+                    norm_replace_adjusted, adjusted, delta = maybe_normalize_indent(
+                        target_slice, norm_replace, require_target_indent=False
+                    )
+                    if adjusted:
+                        self.indentation_adjusted = True
+                        self.indent_delta = delta
+                        norm_replace = norm_replace_adjusted
                 return norm_replace
 
             alignment = fuzz.partial_ratio_alignment(target_slice, norm_search)
@@ -185,18 +180,13 @@ class PatchEngine:
                 matched_slice = target_slice[src_start:src_end]
 
                 if auto_indent:
-                    disk_non_empty = [l for l in matched_slice.split("\n") if l.strip()]
-                    disk_base_indent = min((l[: len(l) - len(l.lstrip())] for l in disk_non_empty), key=len) if disk_non_empty else ""
-
-                    replace_non_empty = [l for l in norm_replace.split("\n") if l.strip()]
-                    replace_base_indent = min((l[: len(l) - len(l.lstrip())] for l in replace_non_empty), key=len) if replace_non_empty else ""
-
-                    if disk_base_indent != replace_base_indent:
-                        norm_replace_adjusted, adjusted, delta = normalize_indent(norm_replace, disk_base_indent)
-                        if adjusted:
-                            self.indentation_adjusted = True
-                            self.indent_delta = delta
-                            norm_replace = norm_replace_adjusted
+                    norm_replace_adjusted, adjusted, delta = maybe_normalize_indent(
+                        matched_slice, norm_replace, require_target_indent=False
+                    )
+                    if adjusted:
+                        self.indentation_adjusted = True
+                        self.indent_delta = delta
+                        norm_replace = norm_replace_adjusted
 
                 return (
                     target_slice[:src_start]
@@ -206,16 +196,13 @@ class PatchEngine:
             return norm_replace
 
         if auto_indent:
-            from .body_parser import get_base_indent
-            search_base_indent = get_base_indent(norm_search)
-            replace_base_indent = get_base_indent(norm_replace)
-
-            if search_base_indent and search_base_indent != replace_base_indent:
-                norm_replace_adjusted, adjusted, delta = normalize_indent(norm_replace, search_base_indent)
-                if adjusted:
-                    self.indentation_adjusted = True
-                    self.indent_delta = delta
-                    norm_replace = norm_replace_adjusted
+            norm_replace_adjusted, adjusted, delta = maybe_normalize_indent(
+                norm_search, norm_replace, require_target_indent=True
+            )
+            if adjusted:
+                self.indentation_adjusted = True
+                self.indent_delta = delta
+                norm_replace = norm_replace_adjusted
 
         return target_slice.replace(norm_search, norm_replace)
 
@@ -382,15 +369,14 @@ class PatchEngine:
             new_lines = self.file_lines[: start_line - 1] + self.file_lines[end_line:]
         else:
             if auto_indent:
-                from .body_parser import get_base_indent, normalize_indent
-                target_base_indent = get_base_indent(target_slice)
-                replace_base_indent = get_base_indent(norm_replace)
-                if target_base_indent and target_base_indent != replace_base_indent:
-                    norm_replace_adjusted, adjusted, delta = normalize_indent(norm_replace, target_base_indent)
-                    if adjusted:
-                        self.indentation_adjusted = True
-                        self.indent_delta = delta
-                        norm_replace = norm_replace_adjusted
+                from .body_parser import maybe_normalize_indent
+                norm_replace_adjusted, adjusted, delta = maybe_normalize_indent(
+                    target_slice, norm_replace, require_target_indent=True
+                )
+                if adjusted:
+                    self.indentation_adjusted = True
+                    self.indent_delta = delta
+                    norm_replace = norm_replace_adjusted
 
             rep_trimmed = norm_replace[:-1] if norm_replace.endswith("\n") else norm_replace
             rep_lines = rep_trimmed.split("\n")
