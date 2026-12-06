@@ -15,7 +15,7 @@ The idea was simple: keep the wins from editing via scripts, without breaking fi
 | Capability | Native Agent Tools (`edit_file`, `write_file`) | Ad-hoc Shell Scripts (`python -c`, `sed`, `node -e`) | `patchitRIGHT` |
 | :--- | :--- | :--- | :--- |
 | **How it edits** | Replaces an exact contiguous text block in one file, or writes a full file from scratch. | Runs custom one-off regexes, string splits, or line slices directly from the terminal. | Replaces by function/class name, line numbers, or text block across one or multiple files. |
-| **Ways to save output tokens** | Limited. Can replace small blocks in place, but moving or copying code requires the model to re-type every line into the tool call. | High. Can copy, slice, or generate repetitive blocks programmatically without the model re-typing code. | High. Copies or moves whole files, line ranges, or specific functions/classes directly on disk without re-typing code. |
+| **Ways to save output tokens** | Limited. Can replace small blocks in place, but moving or copying code requires the model to re-type every line into the tool call. | High. Can copy, slice, or generate repetitive blocks programmatically without the model re-typing code. | High. Copies or moves whole files, line ranges, or specific functions/classes directly on disk without re-typing code, and retries failed calls via `retry_run_id` without re-sending the full payload. |
 | **Editing flexibility** | Rigid on large edits. If a search block appears twice or indentation drifts slightly, the edit fails or replaces every match blindly. | Unlimited, at the cost of writing and debugging custom script logic on the fly. | Targeted. Supports replacing just a function body, guarding line numbers with text anchors, or enforcing exact match counts. |
 | **Safety against broken files** | Writes directly to disk. No check on whether the edit broke syntax; multi-file changes happen one by one with no rollback if a later edit fails. | None to unlimited. Writing safer scripts requires deeper, more complex logic, which directly diminishes the token win of a one-off patch (instead of writing code, the agent is now writing a complex script). When a script fails, the agent must either rewrite the script itself (if it failed safely) or also mend the broken source files (if it ruined them). | Checks that the code still parses cleanly before saving. Multi-file edits run as a single all-or-nothing update that rolls back if any file fails. |
 
@@ -96,8 +96,8 @@ Then point `"command"` to `"patchitright-mcp"` (with `"args": []`).
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| `patch_file` | Edit existing files by symbol name, text block, guarded line range, line insertion, multi-file broadcast, or mixed atomic batch. | `target_file` / `target_files` / `target_glob` / `files`, `symbol_name`, `search_content`/`replace_content`, `start_line`/`end_line`, `expected_occurrences`, `source_file` |
-| `write_file` | Create or overwrite files from inline text, atomic multi-file batches, or `source_file` (whole-file copy/move, partial slice extraction, or binary copy). | `target_file` (or `path`) / `files`, `code_content` (or `content`) or `source_file`, `source_start_line`/`source_end_line`, `source_symbol`, `cut_source`/`delete_source`, `allow_overwrite` (or `overwrite`) |
+| `patch_file` | Edit existing files by symbol name, text block, guarded line range, line insertion, multi-file broadcast, or mixed atomic batch. | `target_file` / `target_files` / `target_glob` / `files`, `symbol_name`, `search_content`/`replace_content`, `start_line`/`end_line`, `expected_occurrences`, `source_file`, `retry_run_id` |
+| `write_file` | Create or overwrite files from inline text, atomic multi-file batches, or `source_file` (whole-file copy/move, partial slice extraction, or binary copy). | `target_file` (or `path`) / `files`, `code_content` (or `content`) or `source_file`, `source_start_line`/`source_end_line`, `source_symbol`, `cut_source`/`delete_source`, `allow_overwrite` (or `overwrite`), `retry_run_id` |
 | `patchitright_guide` | Return current usage recipes and language style rules. | `file_type` |
 
 ---
@@ -125,6 +125,7 @@ Edit functions and classes by name or extract code directly from another workspa
 * **Pre-write Syntax Checking**: Validates syntax before writing (Python `ast` and bundled `ruff`, JS/TS/JSX/TSX via `biome` -> `tsc` -> `node` -> bundled `tree-sitter`, plus JSON/JSONC, TOML, and YAML) on both destinations and `cut_source` source files.
 * **Strict Occurrence Assertions**: Rejects 0 or ambiguous multi-matches by default; use `expected_occurrences: N` to enforce an exact match count (`allow_multiple` implied when omitted).
 * **Atomic Multi-file & Copy/Cut Transactions**: `files`, `target_files`, `target_glob`, `cut_source`, and `delete_source` execute transactionally with optimistic locking and full rollback on failure.
+* **Stateful Retry on Failure**: Failed calls stash their payload and return a `run_id`. Pass `retry_run_id` with only the changed fields (or targeted batch entries) instead of re-sending the full patch or file content.
 
 ---
 
