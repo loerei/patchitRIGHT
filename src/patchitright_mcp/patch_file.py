@@ -279,7 +279,8 @@ def _prepare_patch_item_sources(
                 continue
             if r.get("replace_content") is not None or r.get("insert_content") is not None:
                 return prepared, _create_error_response(
-                    f"Error: replacements[{idx}] cannot combine 'source_file' with 'replace_content' or 'insert_content'."
+                    f"Error: replacements[{idx}] cannot combine 'source_file' with 'replace_content' or 'insert_content'.",
+                    replacement_index=idx,
                 )
             resolved, err = _resolve_and_record_source(
                 r,
@@ -291,7 +292,7 @@ def _prepare_patch_item_sources(
                 source_mutations=source_mutations,
             )
             if err:
-                return prepared, err
+                return prepared, _create_error_response(err, replacement_index=idx)
             assert resolved is not None
             r_copy = _strip_source_keys(r)
             if r_copy.get("insert_line") is not None:
@@ -561,9 +562,12 @@ def _build_file_items(
         if not isinstance(files_param, list) or not files_param:
             return [], False, _create_error_response("Error: 'files' must be a non-empty array.")
         items: list[dict[str, Any]] = []
-        for raw_item in files_param:
+        for file_idx, raw_item in enumerate(files_param):
             if not isinstance(raw_item, dict):
-                return [], True, _create_error_response("Error: Each entry in 'files' must be an object.")
+                return [], True, _create_error_response(
+                    "Error: Each entry in 'files' must be an object.",
+                    file_index=file_idx,
+                )
             if "target_file" not in raw_item and "path" in raw_item:
                 raw_item["target_file"] = raw_item["path"]
             elif "target_file" not in raw_item and "file_path" in raw_item:
@@ -577,6 +581,7 @@ def _build_file_items(
                 return [], True, _create_error_response(
                     f"Error: Invalid action '{action}'. Expected 'patch', 'write', or 'delete'.",
                     target_file=raw_item.get("target_file"),
+                    file_index=file_idx,
                 )
             if action == "delete":
                 merged = {k: v for k, v in top_defaults.items() if k in ("folder_filter", "file_filter") and v is not None}
@@ -656,15 +661,21 @@ def patch_file(  # noqa: C901 # NOSONAR
         return norm_err
 
     resolved_paths: list[Path] = []
-    for item in file_items:
+    for file_idx, item in enumerate(file_items):
         tf = item.get("target_file") or item.get("path") or item.get("file_path")
         if not tf:
-            return _create_error_response("Error: 'target_file' (or 'path') is required for each item in 'files' array.")
+            err_resp = _create_error_response("Error: 'target_file' (or 'path') is required for each item in 'files' array.")
+            if files_param is not None:
+                err_resp["file_index"] = file_idx
+            return err_resp
         item["target_file"] = os.path.normpath(tf)
         try:
             resolved_paths.append(workspace.resolve_safe_path(item["target_file"]))
         except Exception as e:
-            return _handle_patch_file_value_error(e, item["target_file"])
+            err_resp = _handle_patch_file_value_error(e, item["target_file"])
+            if files_param is not None:
+                err_resp["file_index"] = file_idx
+            return err_resp
 
     norm_resolved = [os.path.normcase(str(rp)) for rp in resolved_paths]
     if len(norm_resolved) != len(set(norm_resolved)):
@@ -678,7 +689,7 @@ def patch_file(  # noqa: C901 # NOSONAR
     original_contents: dict[str, Union[str, bytes]] = {}
     source_mutations: dict[Path, ResolvedSource] = {}
 
-    for item, target_path in zip(file_items, resolved_paths):
+    for file_idx, (item, target_path) in enumerate(zip(file_items, resolved_paths)):
         tf = item["target_file"]
         action = item.get("action", "patch")
 
@@ -694,6 +705,8 @@ def patch_file(  # noqa: C901 # NOSONAR
                 source_mutations=source_mutations,
             )
             if err:
+                if files_param is not None:
+                    return _create_error_response(err, file_index=file_idx)
                 return err
             assert pf is not None
             processed_files.append(pf)
@@ -705,6 +718,8 @@ def patch_file(  # noqa: C901 # NOSONAR
         if action == "delete":
             pf, err = _execute_delete_item(item, target_path, tf, cwd)
             if err:
+                if files_param is not None:
+                    return _create_error_response(err, file_index=file_idx)
                 return err
             assert pf is not None
             processed_files.append(pf)
@@ -717,6 +732,8 @@ def patch_file(  # noqa: C901 # NOSONAR
         file_filter = item.get("file_filter")
         file_content, file_exists, filter_err = _read_file_and_check_filters(target_path, cwd, folder_filter, file_filter)
         if filter_err:
+            if files_param is not None:
+                return _create_error_response(filter_err, target_file=tf, file_index=file_idx)
             return _create_error_response(filter_err, target_file=tf)
 
         item_patch_content = item.get("patch_content")
@@ -724,9 +741,11 @@ def patch_file(  # noqa: C901 # NOSONAR
             "old_start=0" in item_patch_content or "@@ -0,0" in item_patch_content or "@@ -0 " in item_patch_content
         )
         if not file_exists and not is_creation_diff:
+            extra_nf = {"file_index": file_idx} if files_param is not None else {}
             return _create_error_response(
                 f"Target file not found at {target_path}. Use write_file to create new files or supply a valid patch_content creation diff.",
                 target_file=tf,
+                **extra_nf,
             )
 
         prepared_item, prep_err = _prepare_patch_item_sources(
@@ -739,6 +758,8 @@ def patch_file(  # noqa: C901 # NOSONAR
             resolve_top_source=True,
         )
         if prep_err:
+            if files_param is not None:
+                return _create_error_response(prep_err, file_index=file_idx)
             return prep_err
 
         item_kwargs = dict(prepared_item)
@@ -759,10 +780,15 @@ def patch_file(  # noqa: C901 # NOSONAR
             if item_skip_unmatched and isinstance(err, dict) and err.get("no_match"):
                 skipped_files.append({"target_file": tf, "reason": err.get("error", "Pattern not found.")})
                 continue
+            extra_coords: dict[str, Any] = {}
+            if files_param is not None:
+                extra_coords["file_index"] = file_idx
+            if isinstance(err, dict) and "replacement_index" in err:
+                extra_coords["replacement_index"] = err["replacement_index"]
             if multi_file_mode:
                 err_msg = err.get("error", str(err)) if isinstance(err, dict) else str(err)
-                return _create_error_response(f"Validation failed for file {tf}: {err_msg}", target_file=tf)
-            return _create_error_response(err, target_file=tf)
+                return _create_error_response(f"Validation failed for file {tf}: {err_msg}", target_file=tf, **extra_coords)
+            return _create_error_response(err, target_file=tf, **extra_coords)
 
         original_contents[str(target_path)] = file_content
         original_contents[tf] = file_content
@@ -837,9 +863,12 @@ def write_file(
     """Create or overwrite a file from code_content or a source_file copy/slice with validation, or batch write multiple files via files[]."""
     if files is not None:
         normalized_files: list[dict[str, Any]] = []
-        for raw_f in files:
+        for file_idx, raw_f in enumerate(files):
             if not isinstance(raw_f, dict):
-                return _create_error_response("Error: Each entry in 'files' must be an object.")
+                return _create_error_response(
+                    "Error: Each entry in 'files' must be an object.",
+                    file_index=file_idx,
+                )
             item_copy = dict(raw_f)
             item_copy.setdefault("action", "write")
             if item_copy.get("target_file") is None:

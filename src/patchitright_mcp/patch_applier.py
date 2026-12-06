@@ -93,16 +93,16 @@ def _process_single_file_in_memory(
             if is_ins:
                 ins_content = r.get("insert_content")
                 if ins_content == "":
-                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies an empty insert_content."}, None
+                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies an empty insert_content.", "replacement_index": idx}, None
                 if ins_content is None:
-                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies insert_line but is missing insert_content."}, None
+                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies insert_line but is missing insert_content.", "replacement_index": idx}, None
                 if "search_content" in r or "replace_content" in r:
-                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] cannot combine insert_content with search_content or replace_content."}, None
+                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] cannot combine insert_content with search_content or replace_content.", "replacement_index": idx}, None
                 ins_line = _safe_int(r.get("insert_line"))
                 if ins_line is None:
-                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies insert_content but is missing insert_line."}, None
+                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies insert_content but is missing insert_line.", "replacement_index": idx}, None
                 if "symbol_name" in r:
-                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] cannot combine insert_content with symbol_name."}, None
+                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] cannot combine insert_content with symbol_name.", "replacement_index": idx}, None
 
                 resolved_items.append({
                     "r": r,
@@ -127,7 +127,7 @@ def _process_single_file_in_memory(
 
                 if scope in ("full", "body"):
                     if not sym_name or "replace_content" not in r or r.get("replace_content") is None:
-                        return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies symbol_scope '{scope}' but is missing symbol_name or replace_content."}, None
+                        return "", 0, [], "", {"error": f"Error: replacements[{idx}] specifies symbol_scope '{scope}' but is missing symbol_name or replace_content.", "replacement_index": idx}, None
                 elif "search_content" not in r or r.get("search_content") is None:
                     if (
                         r_start is not None
@@ -138,16 +138,18 @@ def _process_single_file_in_memory(
                     ):
                         is_guarded_range = True
                     else:
-                        return "", 0, [], "", {"error": f"Error: replacements[{idx}] is missing search_content or replace_content (or guarded start_line/end_line range)."}, None
+                        return "", 0, [], "", {"error": f"Error: replacements[{idx}] is missing search_content or replace_content (or guarded start_line/end_line range).", "replacement_index": idx}, None
                 elif "replace_content" not in r or r.get("replace_content") is None:
-                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] is missing replace_content."}, None
+                    return "", 0, [], "", {"error": f"Error: replacements[{idx}] is missing replace_content.", "replacement_index": idx}, None
 
                 if sym_name:
                     sym_start, sym_end, sym_err, b_range = _resolve_ast_boundaries(
                         cwd, target_path, sym_name, storage_path, r_start, r_end, scope, file_content
                     )
                     if sym_err:
-                        return "", 0, [], "", sym_err, None
+                        sym_err_copy = dict(sym_err)
+                        sym_err_copy["replacement_index"] = idx
+                        return "", 0, [], "", sym_err_copy, None
                     resolved_start = sym_start
                     resolved_end = sym_end
                     body_range = b_range
@@ -178,7 +180,10 @@ def _process_single_file_in_memory(
 
         sorted_resolved_items = sort_resolved_items_descending(resolved_items)
 
+        current_orig_idx: Optional[int] = None
+
         def run_chain(contents: str, suggest_idx: Optional[int] = None) -> tuple[str, int, list[str], PatchEngine]:
+            nonlocal current_orig_idx
             from .body_parser import is_treesitter_size_exceeded
             is_large = is_treesitter_size_exceeded(contents)
             temp_content = contents
@@ -189,6 +194,7 @@ def _process_single_file_in_memory(
             executed_engines = []
 
             for idx, item in enumerate(sorted_resolved_items):
+                current_orig_idx = item["orig_idx"]
                 r_engine = PatchEngine(temp_content, target_file, bypass_validation=bypass_validation)
                 r = item["r"]
                 scope = item.get("scope", "boundary")
@@ -314,18 +320,26 @@ def _process_single_file_in_memory(
             suggestion = _get_linter_suggestion(target_file) if filtered_warnings else ""
             return patched_file, occurrences, filtered_warnings, suggestion, None, engine
         except SyntaxValidationError as e:
-            return "", 0, [], "", {
+            err_payload: dict[str, Any] = {
                 "error": f"Syntax Error: {str(e)}",
                 "filename": e.filename,
                 "line": e.line,
-                "column": e.column
-            }, None
+                "column": e.column,
+            }
+            if current_orig_idx is not None:
+                err_payload["replacement_index"] = current_orig_idx
+            return "", 0, [], "", err_payload, None
         except NoMatchValueError as e:
             err_payload = _handle_patch_file_value_error(e, target_file)
             err_payload["no_match"] = True
+            if current_orig_idx is not None:
+                err_payload["replacement_index"] = current_orig_idx
             return "", 0, [], "", err_payload, None
         except ValueError as e:
-            return "", 0, [], "", _handle_patch_file_value_error(e, target_file), None
+            err_payload = _handle_patch_file_value_error(e, target_file)
+            if current_orig_idx is not None:
+                err_payload["replacement_index"] = current_orig_idx
+            return "", 0, [], "", err_payload, None
 
     symbol_scope = kwargs.get("symbol_scope", "boundary")
     insert_line = kwargs.get("insert_line")
