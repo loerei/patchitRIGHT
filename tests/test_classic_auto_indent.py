@@ -416,3 +416,31 @@ class TestClassicAutoIndent:
             "def test_second():\n"
             "    return 3\n"
         )
+
+    def test_symbol_body_replacement_preserves_aligned_col0_multiline_string(self, tmp_path, monkeypatch):
+        """Symbol-scoped body replacement must not shift aligned lines with a column-0 multiline string."""
+        monkeypatch.chdir(tmp_path)
+        test_file = tmp_path / "sym_multiline.py"
+        test_file.write_text("def greet():\n    return 'hi'\n")
+
+        res = patch_file(
+            target_file="sym_multiline.py",
+            symbol_name="greet",
+            symbol_scope="body",
+            replace_content="    return '''line1\nline2'''",
+        )
+
+        assert res.get("success") is True
+        assert res.get("indentation_adjusted") is not True
+        assert test_file.read_text() == "def greet():\n    return '''line1\nline2'''\n"
+
+    def test_mixed_tabs_and_spaces_not_misclassified_as_dedent(self):
+        """A tab (4 visual cols) after 4 spaces is not shallower than line 1 and should still normalize."""
+        from patchitright_mcp.body_parser import maybe_normalize_indent
+
+        target = "        x = 1\n        y = 2"
+        replace = "    if True:\n\t    x = 2"
+        adjusted_text, adjusted, _ = maybe_normalize_indent(target, replace)
+
+        assert adjusted is True
+        assert adjusted_text.startswith("        if True:")

@@ -707,7 +707,7 @@ class PatchEngine:
 
         from .body_parser import (
             detect_indent,
-            normalize_indent,
+            maybe_normalize_indent_to_level,
             pad_block_newlines,
         )
 
@@ -740,7 +740,7 @@ class PatchEngine:
 
             # 2. Re-indent replace_content in isolation (skip for arrow expressions)
             if not is_expression:
-                replace_content, adjusted, delta = normalize_indent(replace_content, target_indent)
+                replace_content, adjusted, delta = maybe_normalize_indent_to_level(replace_content, target_indent)
                 self.indentation_adjusted = adjusted
                 self.indent_delta = delta
             else:
@@ -788,7 +788,7 @@ class PatchEngine:
             sig_indent = sig_line[: len(sig_line) - len(sig_line.lstrip())]
 
             # 1. Re-indent full replacement to match signature indent
-            replace_content, adjusted, delta = normalize_indent(replace_content, sig_indent)
+            replace_content, adjusted, delta = maybe_normalize_indent_to_level(replace_content, sig_indent)
             self.indentation_adjusted = adjusted
             self.indent_delta = delta
             self.newline_padded = False
