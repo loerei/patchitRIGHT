@@ -155,6 +155,11 @@ Edit functions and classes by name or extract code directly from another workspa
 * **`PATCHITRIGHT_DEFAULT_TIMEOUT`** (`float`, default: `10.0`): Server execution timeout limit in seconds (`set_timeout: -1` disables timeout).
 * **`PATCHITRIGHT_EXPOSE_BYPASS_VALIDATION`** (`true`/`false`, default: `false`): Exposes `bypass_validation` parameter in schemas.
 * **`PATCHITRIGHT_SHOW_LEGACY`** (`true`/`false`, default: `false`): Exposes legacy `dry_run`, `apply_last_dry_run`, and `batch_patch_files`.
+* **`PATCHITRIGHT_LOG_ENABLED`** (`1`/`0`/`true`/`false`, default: `1`): Enables or disables structured JSONL audit logging for MCP tool calls.
+* **`PATCHITRIGHT_LOG_PATH`** (`string`, optional): Overrides the default OS-standard log file path (`%LOCALAPPDATA%\patchitright\logs\server.jsonl` on Windows, `~/Library/Logs/patchitright/server.jsonl` on macOS, `$XDG_STATE_HOME/patchitright/logs/server.jsonl` or `~/.local/state/patchitright/logs/server.jsonl` on Linux). Accepts a file path or directory path.
+* **`PATCHITRIGHT_LOG_LEVEL`** (`debug`/`info`/`warning`/`error`, default: `info`): Minimum log level. Set `debug` to include internal validator steps.
+* **`PATCHITRIGHT_LOG_MAX_BYTES`** (`int`, default: `5242880`, max: `10485760`): Maximum byte size per JSONL log file before rotation.
+* **`PATCHITRIGHT_LOG_MAX_FILES`** (`int`, default: `5`, max: `10`): Maximum total log files retained (active file plus numbered backups).
 
 ---
 

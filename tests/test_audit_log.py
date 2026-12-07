@@ -188,9 +188,9 @@ async def test_call_tool_non_blocking_on_sink_failure_and_disable_flag(tmp_path,
     assert res.isError is False
     assert not log_file.exists()
 
-    # Now enable logging, point to an unwritable sink (existing directory used via mocked open failure)
+    # Now enable logging, force sink failure, and verify tool succeeds while stderr warns
     monkeypatch.setenv("PATCHITRIGHT_LOG_ENABLED", "1")
-    with patch("builtins.open", side_effect=PermissionError("disk locked")):
+    with patch("patchitright_mcp.audit_log._open_append_restricted", side_effect=PermissionError("disk locked")):
         res2 = await call_tool("patchitright_guide", {})
     assert res2.isError is False
 
@@ -212,3 +212,87 @@ def test_utils_log_step_respects_log_level(tmp_path, monkeypatch):
     assert records[0]["event"] == "debug_step"
     assert records[0]["source"] == "validator"
     assert "visible at debug level" in records[0]["message"]
+
+
+def test_quoted_credentials_home_scrubbing_and_multiline_error_summary(tmp_path):
+    """Quoted credentials, embedded home paths, and multiline source excerpts are scrubbed."""
+    home = str(Path.home())
+    raw = f'Error in {home}/app/main.py: token="quoted-secret-123" password=\'single-secret-456\''
+    cleaned = redact_text(raw)
+    assert "quoted-secret-123" not in cleaned
+    assert "single-secret-456" not in cleaned
+    assert home not in cleaned
+    assert "~" in cleaned
+
+    log_file = tmp_path / "hardened.jsonl"
+    logger = AuditLogger(log_path=log_file)
+    ctx = logger.begin_tool_call(
+        "patch_file",
+        {
+            "target_file": str(tmp_path / "a.py"),
+            "target_glob": f"{home}/repo/**/*.py",
+            "retry_run_id": "raw_retry_token_999",
+        },
+    )
+    multiline_res = CallToolResult(
+        content=[
+            TextContent(
+                type="text",
+                text=json.dumps({
+                    "success": False,
+                    "run_id": "raw_run_token_888",
+                    "error": "SyntaxValidationError: invalid syntax\n  12 | SECRET_SOURCE_LINE = 42\n",
+                }),
+            )
+        ],
+        isError=True,
+    )
+    logger.end_tool_call(ctx, result=multiline_res)
+
+    raw_text = log_file.read_text(encoding="utf-8")
+    assert "raw_retry_token_999" not in raw_text
+    assert "raw_run_token_888" not in raw_text
+    assert "SECRET_SOURCE_LINE" not in raw_text
+    assert home not in raw_text
+
+    records = _read_jsonl(log_file)
+    assert "retry_ref" in records[0] and "retry_run_id" not in records[0]
+    assert "run_ref" in records[1] and "run_id" not in records[1]
+    assert records[1]["error"] == "SyntaxValidationError: invalid syntax"
+
+
+def test_canonical_path_overlap_and_backup_pruning_and_size_cap(tmp_path, monkeypatch, capsys):
+    """Relative vs absolute aliases share overlap keys; stale backups are pruned; failed rotation respects cap."""
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "same.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    log_file = tmp_path / "server.jsonl"
+    # Pre-seed stale backup beyond max_files=2
+    stale_backup = tmp_path / "server.jsonl.5"
+    stale_backup.write_text("stale\n", encoding="utf-8")
+
+    logger = AuditLogger(log_path=log_file, max_bytes=550, max_files=2)
+    ctx_rel = logger.begin_tool_call("patch_file", {"target_file": "same.py"})
+    ctx_abs = logger.begin_tool_call("patch_file", {"target_file": str(target)})
+    logger.end_tool_call(ctx_abs, result=CallToolResult(content=[TextContent(type="text", text='{"success":true}')], isError=False))
+    logger.end_tool_call(ctx_rel, result=CallToolResult(content=[TextContent(type="text", text='{"success":true}')], isError=False))
+
+    # Collect all records across active + rotated file
+    all_records = []
+    for candidate in (tmp_path / "server.jsonl.1", log_file):
+        if candidate.exists():
+            all_records.extend(_read_jsonl(candidate))
+
+    starts = [r for r in all_records if r["event"] == "tool_start"]
+    assert max(r["target_in_flight"] for r in starts) == 2
+    assert not stale_backup.exists()
+
+    # If rotation fails, emit must not append past max_bytes and must warn on stderr (not stdout)
+    size_before = log_file.stat().st_size
+    with patch.object(logger, "_rotate_locked", return_value=False):
+        logger.emit("info", {"event": "overflow_test", "note": "z" * 400})
+    assert log_file.stat().st_size == size_before
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[patchitright-audit]" in captured.err
