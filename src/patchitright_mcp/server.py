@@ -14,6 +14,7 @@ from mcp.server import Server
 from mcp.types import CallToolResult, TextContent, Tool
 
 from . import __version__
+from .audit_log import get_audit_logger
 from .guide_content import generate_patchitright_guide
 from .patch_file import (
     apply_last_dry_run,
@@ -143,7 +144,23 @@ async def list_tools() -> list[Tool]:
 
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> CallToolResult:
-    """Execute the requested tool."""
+    """Execute the requested tool with structured JSONL audit logging."""
+    audit = get_audit_logger()
+    ctx = audit.begin_tool_call(name, arguments)
+    result: Optional[CallToolResult] = None
+    caught_exc: Optional[BaseException] = None
+    try:
+        result = await _dispatch_tool(name, arguments)
+        return result
+    except BaseException as exc:
+        caught_exc = exc
+        raise
+    finally:
+        audit.end_tool_call(ctx, result=result, exc=caught_exc)
+
+
+async def _dispatch_tool(name: str, arguments: dict) -> CallToolResult:
+    """Route and execute the requested tool."""
     if name not in ("patch_file", "batch_patch_files", "apply_last_dry_run", "write_file", "patchitright_guide"):
         raise ValueError(f"Unknown tool: {name}")
 
