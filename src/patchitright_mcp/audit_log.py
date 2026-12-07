@@ -342,7 +342,7 @@ class AuditLogger:
         self._lock = threading.Lock()
         self._in_flight = 0
         self._target_in_flight: dict[str, int] = {}
-        self._last_warn_monotonic: float = 0.0
+        self._last_warn_monotonic: Optional[float] = None
 
     def _current_config(self) -> tuple[bool, int, Path, int, int]:
         env = os.environ
@@ -356,7 +356,7 @@ class AuditLogger:
     def _warn_sink_failure(self, message: str) -> None:
         """Emit a rate-limited diagnostic strictly to stderr without raising."""
         now = time.monotonic()
-        if (now - self._last_warn_monotonic) < SINK_WARN_INTERVAL_SECONDS:
+        if self._last_warn_monotonic is not None and (now - self._last_warn_monotonic) < SINK_WARN_INTERVAL_SECONDS:
             return
         self._last_warn_monotonic = now
         try:
