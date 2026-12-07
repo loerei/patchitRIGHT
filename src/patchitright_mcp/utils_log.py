@@ -1,17 +1,10 @@
-import time
-import os
+"""Legacy debug step logger shim delegating to structured AuditLogger."""
 
-LOG_FILE = "D:\\Projects\\patchitRIGHT\\mcp_debug.log"
+from __future__ import annotations
 
-def log_step(message: str):
-    try:
-        # Clear log if it grows too large
-        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 1024 * 1024:
-            try:
-                os.remove(LOG_FILE)
-            except Exception:
-                pass
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
-    except Exception:
-        pass
+from .audit_log import get_audit_logger
+
+
+def log_step(message: str) -> None:
+    """Emit a validator/internal debug step through the structured audit logger."""
+    get_audit_logger().log_debug("validator", message)
