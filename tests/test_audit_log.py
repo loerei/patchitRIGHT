@@ -267,32 +267,38 @@ def test_canonical_path_overlap_and_backup_pruning_and_size_cap(tmp_path, monkey
     target = tmp_path / "same.py"
     target.write_text("x = 1\n", encoding="utf-8")
 
-    log_file = tmp_path / "server.jsonl"
-    # Pre-seed stale backup beyond max_files=2
+    # 1. Canonical path overlap (independent of OS tmp_path length)
+    overlap_log = tmp_path / "overlap.jsonl"
+    overlap_logger = AuditLogger(log_path=overlap_log)
+    ctx_rel = overlap_logger.begin_tool_call("patch_file", {"target_file": "same.py"})
+    ctx_abs = overlap_logger.begin_tool_call("patch_file", {"target_file": str(target)})
+    overlap_logger.end_tool_call(
+        ctx_abs,
+        result=CallToolResult(content=[TextContent(type="text", text='{"success":true}')], isError=False),
+    )
+    overlap_logger.end_tool_call(
+        ctx_rel,
+        result=CallToolResult(content=[TextContent(type="text", text='{"success":true}')], isError=False),
+    )
+
+    starts = [r for r in _read_jsonl(overlap_log) if r["event"] == "tool_start"]
+    assert max(r["target_in_flight"] for r in starts) == 2
+
+    # 2. Stale backup pruning and failed-rotation size cap
+    rot_log = tmp_path / "server.jsonl"
     stale_backup = tmp_path / "server.jsonl.5"
     stale_backup.write_text("stale\n", encoding="utf-8")
 
-    logger = AuditLogger(log_path=log_file, max_bytes=550, max_files=2)
-    ctx_rel = logger.begin_tool_call("patch_file", {"target_file": "same.py"})
-    ctx_abs = logger.begin_tool_call("patch_file", {"target_file": str(target)})
-    logger.end_tool_call(ctx_abs, result=CallToolResult(content=[TextContent(type="text", text='{"success":true}')], isError=False))
-    logger.end_tool_call(ctx_rel, result=CallToolResult(content=[TextContent(type="text", text='{"success":true}')], isError=False))
-
-    # Collect all records across active + rotated file
-    all_records = []
-    for candidate in (tmp_path / "server.jsonl.1", log_file):
-        if candidate.exists():
-            all_records.extend(_read_jsonl(candidate))
-
-    starts = [r for r in all_records if r["event"] == "tool_start"]
-    assert max(r["target_in_flight"] for r in starts) == 2
+    rot_logger = AuditLogger(log_path=rot_log, max_bytes=350, max_files=2)
+    for idx in range(6):
+        rot_logger.emit("info", {"event": "rot_prune", "idx": idx, "note": "a" * 80})
     assert not stale_backup.exists()
 
     # If rotation fails, emit must not append past max_bytes and must warn on stderr (not stdout)
-    size_before = log_file.stat().st_size
-    with patch.object(logger, "_rotate_locked", return_value=False):
-        logger.emit("info", {"event": "overflow_test", "note": "z" * 400})
-    assert log_file.stat().st_size == size_before
+    size_before = rot_log.stat().st_size
+    with patch.object(rot_logger, "_rotate_locked", return_value=False):
+        rot_logger.emit("info", {"event": "overflow_test", "note": "z" * 200})
+    assert rot_log.stat().st_size == size_before
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "[patchitright-audit]" in captured.err
