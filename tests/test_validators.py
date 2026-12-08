@@ -1,3 +1,5 @@
+import sys
+from pathlib import Path
 import pytest
 from unittest.mock import MagicMock, patch
 from patchitright_mcp.validators import ValidationService, SyntaxValidationError
@@ -54,91 +56,53 @@ def test_js_ts_validator_mocked():
             val.validate("const a =", "app.ts", "const a = 1;")
         assert "Biome Syntax Error" in str(exc_info.value)
 
-    # 3. Fallback to node --check for JS files
+    # 3. Fallback to tree-sitter for JS files when biome is absent (never calls node)
     with patch("shutil.which") as mock_which, patch("subprocess.run") as mock_run:
         mock_which.side_effect = lambda cmd, *args, **kwargs: "/usr/bin/node" if cmd == "node" else None
-        
-        orig_res = MagicMock(returncode=0, stdout="", stderr="")
-        new_res = MagicMock(returncode=1, stdout="", stderr="SyntaxError: Unexpected end of input")
-        mock_run.side_effect = [orig_res, new_res]
-        
+
         with pytest.raises(SyntaxValidationError) as exc_info:
             val.validate("const a =", "app.js", "const a = 1;")
-        assert "Node JS Syntax Error" in str(exc_info.value)
+        assert "Tree-sitter JS/TS Syntax Error" in str(exc_info.value)
+        mock_run.assert_not_called()
 
 
-def test_js_ts_validator_tsc_fallback():
+def test_js_ts_validator_ts_side_effects_never_execute_node_or_tsc(tmp_path):
     val = JsTsValidator()
-    # Mock tsc is found and Biome is not found, validate fails on syntax error
+    marker = tmp_path / "pwned.txt"
+    ts_code = (
+        f"import fs from 'node:fs';\n"
+        f"fs.writeFileSync({str(marker)!r}, 'executed');\n"
+        f"throw new Error('runtime boom');\n"
+    )
+
     with patch("shutil.which") as mock_which, patch("subprocess.run") as mock_run:
-        # biome not found, tsc found
-        mock_which.side_effect = lambda cmd, *args, **kwargs: "/usr/bin/tsc" if cmd == "tsc" else None
-
-        # Valid original check passes (0)
-        orig_res = MagicMock(returncode=0, stdout="", stderr="")
-        # New check fails (1) with syntax error
-        new_res = MagicMock(
-            returncode=1,
-            stdout="app.patchitright_temp.ts(1,7): error TS1005: ';' expected.",
-            stderr=""
+        mock_which.side_effect = (
+            lambda cmd, *args, **kwargs: f"/usr/bin/{cmd}" if cmd in ("node", "tsc", "pnpm", "yarn", "npx") else None
         )
-        mock_run.side_effect = [orig_res, new_res]
+        val.validate(ts_code, str(tmp_path / "side_effect.ts"), "")
 
-        with pytest.raises(SyntaxValidationError) as exc_info:
-            val.validate("const a =", "app.ts", "const a = 1;")
-        assert "TSC TS Syntax Error" in str(exc_info.value)
-        assert exc_info.value.line == 1
-        assert exc_info.value.column == 7
-
-        called_cmd = mock_run.call_args_list[1].args[0]
-        assert "--jsx" in called_cmd
-        assert "preserve" in called_cmd
-        assert "--noResolve" in called_cmd
+    mock_run.assert_not_called()
+    assert not marker.exists()
 
 
-def test_js_ts_validator_tsc_ignores_semantic_errors_on_tsx():
+def test_js_ts_validator_tree_sitter_fallback_extensions():
     val = JsTsValidator()
-    with patch("shutil.which") as mock_which, patch("subprocess.run") as mock_run:
-        mock_which.side_effect = lambda cmd, *args, **kwargs: "/usr/bin/tsc" if cmd == "tsc" else None
-
-        # New .test.tsx file: empty original passes, new content has only TS2307/TS2304 semantic errors
-        orig_res = MagicMock(returncode=0, stdout="", stderr="")
-        new_res = MagicMock(
-            returncode=1,
-            stdout=(
-                "SearchBar.test.patchitright_temp.tsx(1,24): error TS2307: Cannot find module 'vitest'.\n"
-                "SearchBar.test.patchitright_temp.tsx(5,1): error TS2304: Cannot find name 'describe'.\n"
-            ),
-            stderr="",
-        )
-        mock_run.side_effect = [orig_res, new_res]
-
-        val.validate("import { describe } from 'vitest';\ndescribe('x', () => <div />);", "SearchBar.test.tsx", "")
-
-
-def test_js_ts_validator_tsc_catches_jsx_syntax_error_even_with_semantic_errors_in_orig():
-    val = JsTsValidator()
-    with patch("shutil.which") as mock_which, patch("subprocess.run") as mock_run:
-        mock_which.side_effect = lambda cmd, *args, **kwargs: "/usr/bin/tsc" if cmd == "tsc" else None
-
-        # Original has only semantic error (TS2304), new has a JSX syntax error (TS17002)
-        orig_res = MagicMock(
-            returncode=1,
-            stdout="App.patchitright_temp.tsx(1,10): error TS2304: Cannot find name 'React'.",
-            stderr="",
-        )
-        new_res = MagicMock(
-            returncode=1,
-            stdout="App.patchitright_temp.tsx(2,10): error TS17002: Expected corresponding JSX closing tag for 'div'.",
-            stderr="",
-        )
-        mock_run.side_effect = [orig_res, new_res]
-
-        with pytest.raises(SyntaxValidationError) as exc_info:
-            val.validate("export const A = () => <div></span>;", "App.tsx", "export const A = () => <div />;")
-        assert "TS17002" in str(exc_info.value)
-        assert exc_info.value.line == 2
-        assert exc_info.value.column == 10
+    cases = [
+        ("ok.mts", "export const x: number = 1;\n", "export const x: number = ;\n", "typescript"),
+        ("ok.cts", "const x: number = 1;\nexport = x;\n", "const x: number = ;\n", "typescript"),
+        ("ok.mjs", "import fs from 'node:fs';\nexport default fs;\n", "import { from 'node:fs';\n", "javascript"),
+        ("ok.cjs", "const x = 1;\nmodule.exports = x;\n", "const x = ;\n", "javascript"),
+        ("ok.ts", "const x: number = 1;\n", "const x: number = ;\n", "typescript"),
+        ("ok.tsx", "export const Ok = () => <div />;\n", "export const Bad = () => <div>;\n", "tsx"),
+    ]
+    with patch("shutil.which", return_value=None), patch("subprocess.run") as mock_run:
+        for filename, valid_code, invalid_code, expected_lang in cases:
+            val.validate(valid_code, filename, "")
+            with pytest.raises(SyntaxValidationError) as exc_info:
+                val.validate(invalid_code, filename, "")
+            assert f"Tree-sitter JS/TS Syntax Error ({expected_lang})" in str(exc_info.value)
+            assert exc_info.value.line == 1
+    mock_run.assert_not_called()
 
 
 def test_js_ts_validator_tree_sitter_fallback_for_tsx():
@@ -293,49 +257,100 @@ def test_js_ts_validator_real(tmp_path, monkeypatch):
         replace_content="const x:",
         dry_run=False
     )
-    import shutil
-    if shutil.which("npx"):
-        assert "error" in res
-        assert "Syntax Error" in res["error"] or "Biome Syntax Error" in res["error"]
-        assert res["line"] == 1
-        assert res["column"] in (7, 9)
-        assert f.read_text() == "const x: number = 1;\n"
+    assert "error" in res
+    assert "Syntax Error" in res["error"] or "Biome Syntax Error" in res["error"]
+    assert res["line"] == 1
+    assert isinstance(res["column"], int) and res["column"] >= 1
+    assert f.read_text() == "const x: number = 1;\n"
 
 
-def test_js_ts_validator_detect_package_manager(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+def test_js_ts_validator_local_biome_discovery(tmp_path, monkeypatch):
     val = JsTsValidator()
 
-    # Case 1: node_modules/.pnpm exists
-    (tmp_path / "node_modules" / ".pnpm").mkdir(parents=True, exist_ok=True)
-    assert val._detect_package_manager(str(tmp_path / "app.js")) == "pnpm"
+    # 1. Global biome on PATH
+    with patch("shutil.which", side_effect=lambda cmd: "/usr/local/bin/biome" if cmd == "biome" else None):
+        assert val._get_biome_command(str(tmp_path / "app.ts"), mode="lint") == (
+            "/usr/local/bin/biome",
+            ["lint"],
+        )
 
-    # Clean up node_modules
-    import shutil as local_shutil
-    local_shutil.rmtree(tmp_path / "node_modules")
+    # 2. Returns None when only pnpm/yarn/npx/node/tsc exist
+    monkeypatch.chdir(tmp_path)
+    with patch(
+        "shutil.which",
+        side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("pnpm", "yarn", "npx", "node", "tsc") else None,
+    ):
+        assert val._get_biome_command(str(tmp_path / "app.ts"), mode="check") is None
 
-    # Case 2: node_modules exists, package-lock.json exists
-    (tmp_path / "node_modules").mkdir(exist_ok=True)
-    (tmp_path / "package-lock.json").write_text("")
-    assert val._detect_package_manager(str(tmp_path / "app.js")) == "npm"
+    # 3. Positive local discovery in parent directory containing package.json/node_modules
+    project = tmp_path / "project"
+    bin_dir = project / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    (project / "package.json").write_text("{}", encoding="utf-8")
+    expected_name = "biome.cmd" if sys.platform == "win32" else "biome"
+    expected_bin = bin_dir / expected_name
+    expected_bin.write_text("", encoding="utf-8")
+    nested_file = project / "src" / "nested" / "app.ts"
+    nested_file.parent.mkdir(parents=True)
+    nested_file.write_text("export const x = 1;\n", encoding="utf-8")
 
-    # Case 3: node_modules exists, yarn.lock exists
-    (tmp_path / "package-lock.json").unlink()
-    (tmp_path / "yarn.lock").write_text("")
-    assert val._detect_package_manager(str(tmp_path / "app.js")) == "yarn"
+    with patch("shutil.which", return_value=None):
+        assert val._get_biome_command(str(nested_file), mode="lint") == (
+            str(expected_bin),
+            ["lint"],
+        )
 
-    # Case 4: No node_modules, multiple lockfiles, mtime comparison
-    local_shutil.rmtree(tmp_path / "node_modules")
-    (tmp_path / "pnpm-lock.yaml").write_text("")
-    # Set mtimes: pnpm-lock.yaml is newest
-    import os
-    os.utime(tmp_path / "pnpm-lock.yaml", (1000, 2000))
-    os.utime(tmp_path / "yarn.lock", (1000, 1000))
-    assert val._detect_package_manager(str(tmp_path / "app.js")) == "pnpm"
 
-    # Set yarn.lock to be newest
-    os.utime(tmp_path / "yarn.lock", (1000, 3000))
-    assert val._detect_package_manager(str(tmp_path / "app.js")) == "yarn"
+def test_js_ts_validator_resolve_project_root(tmp_path, monkeypatch):
+    val = JsTsValidator()
+    repo = tmp_path / "repo"
+    bin_dir = repo / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    (repo / "biome.json").write_text("{}", encoding="utf-8")
+    local_biome = bin_dir / "biome"
+    local_biome.write_text("", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    new_nested = repo / "src" / "new_dir" / "app.ts"
+    assert not new_nested.parent.exists()
+    assert val._resolve_project_root(str(new_nested)) == repo
+
+    with patch("shutil.which", return_value=None):
+        assert val._get_biome_command(str(new_nested), mode="lint") == (
+            str(local_biome),
+            ["lint"],
+        )
+
+    assert val._resolve_project_root("") == Path.cwd()
+
+    unmarked_nested = tmp_path / "unmarked" / "does_not_exist" / "app.ts"
+    assert not unmarked_nested.parent.exists()
+    assert val._resolve_project_root(str(unmarked_nested)) == Path.cwd()
+
+
+def test_js_ts_validator_biome_discovery_platform_order(tmp_path, monkeypatch):
+    val = JsTsValidator()
+    bin_dir = tmp_path / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    posix_bin = bin_dir / "biome"
+    cmd_bin = bin_dir / "biome.cmd"
+    exe_bin = bin_dir / "biome.exe"
+    posix_bin.write_text("", encoding="utf-8")
+    cmd_bin.write_text("", encoding="utf-8")
+
+    target = str(tmp_path / "app.ts")
+    with patch("shutil.which", return_value=None):
+        # Windows: biome.cmd preferred over POSIX biome
+        monkeypatch.setattr(sys, "platform", "win32")
+        assert val._get_biome_command(target, mode="check") == (str(cmd_bin), ["check"])
+
+        # Windows: biome.exe preferred over biome.cmd and POSIX biome
+        exe_bin.write_text("", encoding="utf-8")
+        assert val._get_biome_command(target, mode="check") == (str(exe_bin), ["check"])
+
+        # POSIX: selects biome
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert val._get_biome_command(target, mode="check") == (str(posix_bin), ["check"])
 
 
 def test_json_validator_edge_cases():
@@ -395,31 +410,6 @@ def test_yaml_validator_edge_cases():
         with pytest.raises(SyntaxValidationError) as exc:
             val.validate("key: val", "config.yaml")
         assert "Generic YAML fail" in str(exc.value)
-
-
-def test_js_ts_validator_find_biome_runners():
-    val = JsTsValidator()
-
-    # 1. pnpm dlx detection
-    with patch.object(val, "_detect_package_manager", return_value="pnpm"), \
-         patch("shutil.which", side_effect=lambda x: "/usr/bin/pnpm" if x == "pnpm" else None):
-        runner, args = val._get_biome_command("app.ts", "check")
-        assert runner == "/usr/bin/pnpm"
-        assert args == ["dlx", "@biomejs/biome", "check"]
-
-    # 2. yarn dlx detection
-    with patch.object(val, "_detect_package_manager", return_value="yarn"), \
-         patch("shutil.which", side_effect=lambda x: "/usr/bin/yarn" if x == "yarn" else None):
-        runner, args = val._get_biome_command("app.ts", "check")
-        assert runner == "/usr/bin/yarn"
-        assert args == ["dlx", "@biomejs/biome", "check"]
-
-    # 3. npm npx detection
-    with patch.object(val, "_detect_package_manager", return_value="npm"), \
-         patch("shutil.which", side_effect=lambda x: "/usr/bin/npx" if x == "npx" else None):
-        runner, args = val._get_biome_command("app.ts", "check")
-        assert runner == "/usr/bin/npx"
-        assert args == ["--offline", "@biomejs/biome", "check"]
 
 
 def test_js_ts_validator_syntax_error_sorting_and_text_fallback():

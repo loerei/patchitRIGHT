@@ -123,10 +123,9 @@ def test_write_file_dry_run_and_apply(temp_workspace):
 
 
 def test_write_file_es_module_js_node_fallback(temp_workspace, monkeypatch):
-    """Test writing ES Module .js file when package.json contains 'type': 'module'."""
-    # Force Biome check to fail to trigger node check fallback
+    """Test writing ES Module .js file when Biome is unavailable and tree-sitter validates syntax."""
     from patchitright_mcp.validators.javascript import JsTsValidator
-    monkeypatch.setattr(JsTsValidator, "_get_biome_command", lambda self, filename="": None)
+    monkeypatch.setattr(JsTsValidator, "_get_biome_command", lambda self, filename="", mode="check": None)
 
     # Set up package.json with "type": "module"
     pkg_json = temp_workspace / "package.json"
@@ -147,9 +146,9 @@ def test_write_file_es_module_js_node_fallback(temp_workspace, monkeypatch):
 
 
 def test_write_file_mjs_and_cjs_syntax(temp_workspace, monkeypatch):
-    """Test syntax validation for .mjs and .cjs extensions under node check fallback."""
+    """Test syntax validation for .mjs and .cjs extensions when Biome is unavailable."""
     from patchitright_mcp.validators.javascript import JsTsValidator
-    monkeypatch.setattr(JsTsValidator, "_get_biome_command", lambda self, filename="": None)
+    monkeypatch.setattr(JsTsValidator, "_get_biome_command", lambda self, filename="", mode="check": None)
 
     # Valid .mjs file
     mjs_target = "module.mjs"
