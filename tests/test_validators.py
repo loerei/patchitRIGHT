@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from pathlib import Path
 import pytest
@@ -406,6 +407,153 @@ def test_yaml_validator_edge_cases():
         with pytest.raises(SyntaxValidationError) as exc:
             val.validate("key: val", "config.yaml")
         assert "Generic YAML fail" in str(exc.value)
+
+
+def test_js_ts_and_json_lint_stdin_zero_temp_files_and_flags(tmp_path):
+    js_val = JsTsValidator()
+    json_val = JsonValidator()
+
+    ts_file = str(tmp_path / "app.ts")
+    json_file = str(tmp_path / "config.json")
+    ts_code = "let x = 1;\nconsole.log(x);\n"
+    json_code = '{"a": 1, "a": 2}\n'
+
+    with patch("shutil.which", side_effect=lambda cmd: "/usr/bin/biome" if cmd == "biome" else None), \
+         patch("subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=1, stdout="app.ts:1:1 lint/style/useConst\n", stderr="")
+
+        # Default mode ("check")
+        warnings = js_val.lint(ts_code, ts_file)
+        assert warnings == ["app.ts:1:1 lint/style/useConst"]
+        cmd, kwargs = mock_run.call_args.args[0], mock_run.call_args.kwargs
+        assert cmd == ["/usr/bin/biome", "check", f"--stdin-file-path={ts_file}"]
+        assert kwargs["input"] == ts_code
+        assert kwargs["shell"] is False
+        assert list(tmp_path.iterdir()) == []
+
+        # ignore_format=True -> "lint"
+        js_val.lint(ts_code, ts_file, ignore_format=True)
+        assert mock_run.call_args.args[0] == ["/usr/bin/biome", "lint", f"--stdin-file-path={ts_file}"]
+
+        # ignore_codesmell=True -> "format"
+        js_val.lint(ts_code, ts_file, ignore_codesmell=True)
+        assert mock_run.call_args.args[0] == ["/usr/bin/biome", "format", f"--stdin-file-path={ts_file}"]
+
+        # Both ignored -> short-circuits without spawning subprocess
+        prev_calls = mock_run.call_count
+        assert js_val.lint(ts_code, ts_file, ignore_format=True, ignore_codesmell=True) == []
+        assert mock_run.call_count == prev_calls
+
+        # JsonValidator.lint delegates to JsTsValidator.lint via stdin with zero temp files
+        mock_run.return_value = MagicMock(returncode=1, stdout="config.json:1:10 duplicate key\n", stderr="")
+        json_warnings = json_val.lint(json_code, json_file)
+        assert json_warnings == ["config.json:1:10 duplicate key"]
+        j_cmd, j_kwargs = mock_run.call_args.args[0], mock_run.call_args.kwargs
+        assert j_cmd == ["/usr/bin/biome", "check", f"--stdin-file-path={json_file}"]
+        assert j_kwargs["input"] == json_code
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_js_ts_lint_cwd_resolution(tmp_path, monkeypatch):
+    val = JsTsValidator()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "biome.json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    not_yet_created_in_repo = repo / "src" / "new_dir" / "app.ts"
+    assert not not_yet_created_in_repo.parent.exists()
+
+    unmarked_not_yet_created = tmp_path / "unmarked" / "deep" / "app.ts"
+    assert not unmarked_not_yet_created.parent.exists()
+
+    with patch("shutil.which", side_effect=lambda cmd: "/usr/bin/biome" if cmd == "biome" else None), \
+         patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_run:
+        val.lint("const x = 1;\n", str(not_yet_created_in_repo))
+        assert mock_run.call_args.kwargs["cwd"] == repo
+
+        val.lint("const x = 1;\n", str(unmarked_not_yet_created))
+        assert mock_run.call_args.kwargs["cwd"] == Path.cwd()
+
+
+def test_js_ts_lint_windows_cmd_safety_and_sanitization(monkeypatch):
+    val = JsTsValidator()
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with patch("shutil.which", side_effect=lambda cmd: r"C:\tools\biome.cmd" if cmd == "biome" else None), \
+         patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_run, \
+         patch("patchitright_mcp.validators.javascript.log_step", autospec=True) as mock_log:
+        # 1. Benign filename passes unchanged
+        val.lint("const a = 1;\n", "src/app.ts")
+        cmd, kwargs = mock_run.call_args.args[0], mock_run.call_args.kwargs
+        assert cmd == [r"C:\tools\biome.cmd", "check", "--stdin-file-path=src/app.ts"]
+        assert kwargs.get("shell", False) is False
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("errors") == "replace"
+
+        # 2. Adversarial filename with .ts extension -> sanitized to stdin.ts
+        val.lint("const a = 1;\n", "a&calc.ts")
+        cmd, kwargs = mock_run.call_args.args[0], mock_run.call_args.kwargs
+        assert cmd == [r"C:\tools\biome.cmd", "check", "--stdin-file-path=stdin.ts"]
+        assert kwargs.get("shell", False) is False
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("errors") == "replace"
+        assert any("sanitized stdin-file-path to stdin.ts" in call.args[0] for call in mock_log.call_args_list)
+
+        # 3. Extensionless adversarial filename -> sanitized to stdin.js
+        val.lint("const a = 1;\n", "a&calc")
+        cmd = mock_run.call_args.args[0]
+        assert cmd == [r"C:\tools\biome.cmd", "check", "--stdin-file-path=stdin.js"]
+        assert any("sanitized stdin-file-path to stdin.js" in call.args[0] for call in mock_log.call_args_list)
+
+
+def test_js_ts_lint_timeout_and_oserror_degrade_gracefully():
+    val = JsTsValidator()
+
+    # TimeoutExpired
+    with patch("shutil.which", side_effect=lambda cmd: "/usr/bin/biome" if cmd == "biome" else None), \
+         patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["/usr/bin/biome"], timeout=10)) as mock_run, \
+         patch("patchitright_mcp.validators.javascript.log_step", autospec=True) as mock_log:
+        result = val.lint("const x = 1;\n", "app.ts")
+        assert result == []
+        assert mock_run.call_count == 1
+        assert any("biome execution failed" in call.args[0] for call in mock_log.call_args_list)
+
+    # OSError
+    with patch("shutil.which", side_effect=lambda cmd: "/usr/bin/biome" if cmd == "biome" else None), \
+         patch("subprocess.run", side_effect=OSError("spawn failed")) as mock_run, \
+         patch("patchitright_mcp.validators.javascript.log_step", autospec=True) as mock_log:
+        result = val.lint("const x = 1;\n", "app.ts")
+        assert result == []
+        assert mock_run.call_count == 1
+        assert any("spawn failed" in call.args[0] for call in mock_log.call_args_list)
+
+
+def test_js_ts_lint_output_cleaning_and_noise_filtering():
+    val = JsTsValidator()
+    raw_biome_output = (
+        "<stdin>:1:1 lint/style/useConst\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "  × This let declares a variable that is only assigned once.\n"
+        "  │ 1 │ let x = 1;\n"
+        "  │   │ ▲▲▲\n"
+        "Checked 1 file in 2ms. No fixes applied.\n"
+        "Found 1 warning.\n"
+        "Skipped 1 emitted diagnostic.\n"
+    )
+
+    with patch("shutil.which", side_effect=lambda cmd: "/usr/bin/biome" if cmd == "biome" else None), \
+         patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="", stderr=raw_biome_output)):
+        warnings = val.lint("let x = 1;\n", "src/app.ts")
+
+    assert warnings == [
+        "app.ts:1:1 lint/style/useConst",
+        "  x This let declares a variable that is only assigned once.",
+        "  | 1 | let x = 1;",
+        "  |   | ^^^",
+    ]
+    assert all(w.isascii() for w in warnings)
+    assert not any("Checked" in w or "Found" in w or "emitted" in w or "\u2501\u2501" in w for w in warnings)
 
 
 
