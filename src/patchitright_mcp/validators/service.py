@@ -19,6 +19,8 @@ class ValidationService:
             ".mjs": JsTsValidator,
             ".cjs": JsTsValidator,
             ".ts": JsTsValidator,
+            ".mts": JsTsValidator,
+            ".cts": JsTsValidator,
             ".jsx": JsTsValidator,
             ".tsx": JsTsValidator,
             ".json": JsonValidator,
