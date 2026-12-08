@@ -229,6 +229,24 @@ def test_validation_service():
         service.validate_file("app.json", '{"a": 1,}')
 
 
+def test_validation_service_mts_and_cts():
+    service = ValidationService()
+    assert isinstance(service._get_validator("module.mts"), JsTsValidator)
+    assert isinstance(service._get_validator("common.cts"), JsTsValidator)
+
+    with patch("shutil.which", return_value=None):
+        service.validate_file("module.mts", "export const count: number = 1;\n")
+        service.validate_file("common.cts", "const count: number = 1;\nexport = count;\n")
+
+        with pytest.raises(SyntaxValidationError) as mts_exc:
+            service.validate_file("module.mts", "export const count: number = ;\n")
+        assert "(typescript)" in str(mts_exc.value)
+
+        with pytest.raises(SyntaxValidationError) as cts_exc:
+            service.validate_file("common.cts", "const count: number = ;\n")
+        assert "(typescript)" in str(cts_exc.value)
+
+
 def test_js_ts_validator_biome_warnings_only():
     val = JsTsValidator()
     with patch("shutil.which") as mock_which, patch("subprocess.run") as mock_run:

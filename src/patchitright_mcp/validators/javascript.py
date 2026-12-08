@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from .base import BaseValidator
 from .errors import SyntaxValidationError
+from ..body_parser import detect_language, is_treesitter_size_exceeded
 from ..utils_log import log_step
 
 class BiomeRunnerError(Exception):
@@ -375,9 +376,12 @@ class JsTsValidator(BaseValidator):
         return None
 
     def _validate_with_tree_sitter(self, content: str, filename: str, original_content: str = "") -> None:
-        """In-process syntax fallback using tree-sitter when Biome/tsc/Node are unavailable or unsupported."""
-        suffix = Path(filename).suffix.lower()
-        lang = "tsx" if suffix == ".tsx" else ("typescript" if suffix == ".ts" else "javascript")
+        """In-process syntax fallback using tree-sitter when Biome is unavailable or unsupported."""
+        if is_treesitter_size_exceeded(content):
+            log_step("JsTsValidator.validate: content exceeds tree-sitter size limit, skipping validation")
+            return
+
+        lang = detect_language(filename) or "javascript"
         try:
             from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
             parser = get_parser(lang)
@@ -386,6 +390,9 @@ class JsTsValidator(BaseValidator):
             return
 
         if original_content:
+            if is_treesitter_size_exceeded(original_content):
+                log_step("JsTsValidator.validate: original content exceeds tree-sitter size limit, skipping validation")
+                return
             orig_tree = parser.parse(original_content.encode("utf-8"))
             if orig_tree.root_node.has_error:
                 log_step("JsTsValidator.validate: original failed tree-sitter check, skipping validation")
