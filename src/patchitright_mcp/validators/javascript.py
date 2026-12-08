@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import json
 import re
 from pathlib import Path
@@ -32,48 +33,18 @@ def _clean_biome_output(text: str) -> str:
     return text.encode("ascii", errors="ignore").decode("ascii")
 
 class JsTsValidator(BaseValidator):
-    """Validator adapter for JavaScript and TypeScript using Biome or Node.js --check fallback."""
+    """Validator adapter for JavaScript and TypeScript using local Biome or tree-sitter fallback."""
 
-    BIOME_PACKAGE = "@biomejs/biome"
-
-    def _detect_package_manager(self, filename: str) -> str | None:
-        # Find closest project root by walking up from the target file
-        target_dir = Path(filename).parent if filename else Path.cwd()
-        project_root = Path.cwd()
-        for p in [target_dir] + list(target_dir.parents):
-            if (p / "package.json").exists() or (p / "node_modules").exists():
-                project_root = p
-                break
-
-        # 1. Check active node_modules structure
-        node_modules = project_root / "node_modules"
-        if node_modules.exists():
-            if (node_modules / ".pnpm").exists():
-                return "pnpm"
-            if (project_root / "package-lock.json").exists():
-                return "npm"
-            if (project_root / "yarn.lock").exists():
-                return "yarn"
-
-        # 2. Check lockfile modification times (mtime) if node_modules is missing/empty
-        pnpm_lock = project_root / "pnpm-lock.yaml"
-        npm_lock = project_root / "package-lock.json"
-        yarn_lock = project_root / "yarn.lock"
-
-        lockfiles = []
-        if pnpm_lock.exists():
-            lockfiles.append(("pnpm", pnpm_lock.stat().st_mtime))
-        if npm_lock.exists():
-            lockfiles.append(("npm", npm_lock.stat().st_mtime))
-        if yarn_lock.exists():
-            lockfiles.append(("yarn", yarn_lock.stat().st_mtime))
-
-        if lockfiles:
-            # Sort by modification time descending (newest first)
-            lockfiles.sort(key=lambda x: x[1], reverse=True)
-            return lockfiles[0][0]
-
-        return None
+    def _resolve_project_root(self, filename: str) -> Path:
+        target_dir = Path(filename).resolve().parent if filename else Path.cwd()
+        for p in [target_dir, *target_dir.parents]:
+            if (
+                (p / "biome.json").exists()
+                or (p / "package.json").exists()
+                or (p / "node_modules").exists()
+            ):
+                return p
+        return target_dir if target_dir.exists() else Path.cwd()
 
     def _get_biome_command(self, filename: str = "", mode: str = "check") -> tuple[str, list[str]] | None:
         log_step(f"JsTsValidator: Checking for biome (mode={mode})...")
@@ -82,57 +53,18 @@ class JsTsValidator(BaseValidator):
         if exe:
             log_step(f"JsTsValidator: Found biome globally: {exe}")
             return exe, [mode]
-        
+
         # Check local node_modules relative to the project root
-        target_dir = Path(filename).parent if filename else Path.cwd()
-        project_root = Path.cwd()
-        for p in [target_dir] + list(target_dir.parents):
-            if (p / "package.json").exists() or (p / "node_modules").exists():
-                project_root = p
-                break
+        project_root = self._resolve_project_root(filename)
+        bin_dir = project_root / "node_modules" / ".bin"
+        candidate_names = ("biome.exe", "biome.cmd", "biome") if sys.platform == "win32" else ("biome",)
+        for name in candidate_names:
+            candidate = bin_dir / name
+            if candidate.is_file():
+                log_step(f"JsTsValidator: Found biome locally: {candidate}")
+                return str(candidate), [mode]
 
-        local_paths = [
-            project_root / "node_modules" / ".bin" / "biome",
-            project_root / "node_modules" / ".bin" / "biome.cmd"
-        ]
-        for p in local_paths:
-            if p.exists():
-                log_step(f"JsTsValidator: Found biome locally: {p}")
-                return str(p), [mode]
-
-        # Check package runners globally/locally using smart detection
-        pm = self._detect_package_manager(filename)
-        if pm == "pnpm":
-            pnpm = shutil.which("pnpm")
-            if pnpm:
-                log_step("JsTsValidator: Detected active pnpm project, using pnpm dlx")
-                return pnpm, ["dlx", self.BIOME_PACKAGE, mode]
-        elif pm == "yarn":
-            yarn = shutil.which("yarn")
-            if yarn:
-                log_step("JsTsValidator: Detected active yarn project, using yarn dlx")
-                return yarn, ["dlx", self.BIOME_PACKAGE, mode]
-        elif pm == "npm":
-            npx = shutil.which("npx")
-            if npx:
-                log_step("JsTsValidator: Detected active npm project, using npx")
-                return npx, ["--offline", self.BIOME_PACKAGE, mode]
-
-        # Fallback if no package manager detected or preferred runner not found
-        npx = shutil.which("npx")
-        if npx:
-            log_step(f"JsTsValidator: Falling back to npx: {npx}")
-            return npx, ["--offline", self.BIOME_PACKAGE, mode]
-        yarn = shutil.which("yarn")
-        if yarn:
-            log_step(f"JsTsValidator: Falling back to yarn dlx: {yarn}")
-            return yarn, ["dlx", self.BIOME_PACKAGE, mode]
-        pnpm = shutil.which("pnpm")
-        if pnpm:
-            log_step(f"JsTsValidator: Falling back to pnpm dlx: {pnpm}")
-            return pnpm, ["dlx", self.BIOME_PACKAGE, mode]
-
-        log_step("JsTsValidator: No biome runner found")
+        log_step("JsTsValidator: No local biome binary found")
         return None
 
     def _parse_biome_json(self, output: str) -> tuple[dict | None, bool]:
@@ -183,53 +115,6 @@ class JsTsValidator(BaseValidator):
                 column = int(match.group(2))
             return err_line, line, column
         return None
-
-    def _get_tsc_command(self, filename: str = "") -> list[str] | None:
-        """Check for tsc globally or locally in node_modules."""
-        tsc_exe = shutil.which("tsc")
-        log_step(f"JsTsValidator.validate: fallback tsc check path: {tsc_exe}")
-        if tsc_exe:
-            return [tsc_exe]
-        target_dir = Path(filename).parent if filename else Path.cwd()
-        for p in [target_dir] + list(target_dir.parents):
-            local_tsc = p / "node_modules" / ".bin" / ("tsc.cmd" if os.name == 'nt' else "tsc")
-            if local_tsc.exists():
-                return [str(local_tsc)]
-        return None
-
-    _TSC_SYNTAX_ERROR_RE = re.compile(
-        r"^(?P<file>.*?)\((?P<line>\d+),(?P<col>\d+)\):\s*error\s+TS(?P<code>1\d{3}|17\d{3}):\s*(?P<msg>.+)$",
-        re.MULTILINE,
-    )
-
-    def _run_tsc_check(self, tsc_cmd: list[str], temp_path: Path, content: str) -> subprocess.CompletedProcess:
-        """Run tsc check on a temp file."""
-        with open(temp_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
-        return subprocess.run(
-            tsc_cmd + ["--noEmit", "--skipLibCheck", "--noResolve", "--jsx", "preserve", str(temp_path)],
-            text=True,
-            capture_output=True,
-            check=False,
-            shell=(os.name == 'nt'),
-            encoding="utf-8",
-            stdin=subprocess.DEVNULL,
-            timeout=15
-        )
-
-    def _parse_tsc_error(self, err_msg: str, temp_name: str, filename: str) -> SyntaxValidationError | None:
-        """Parse tsc error output and return SyntaxValidationError if a syntax error is present."""
-        err_msg = err_msg.encode("ascii", errors="replace").decode("ascii")
-        matches = list(self._TSC_SYNTAX_ERROR_RE.finditer(err_msg))
-        if not matches:
-            return None
-        match = next((m for m in matches if temp_name in m.group("file")), matches[0])
-        return SyntaxValidationError(
-            message=f"TSC TS Syntax Error: {match.group(0).strip()}",
-            filename=filename,
-            line=int(match.group("line")),
-            column=int(match.group("col"))
-        )
 
     def _cleanup_temp_path(self, temp_path: Path) -> None:
         """Clean up the temporary validation file."""
@@ -410,138 +295,6 @@ class JsTsValidator(BaseValidator):
                 column=column,
             )
 
-    def _validate_with_node(self, content: str, filename: str, original_content: str) -> None:
-        # Node does not support JSX/TSX; route directly to tree-sitter
-        if filename.endswith((".jsx", ".tsx")):
-            self._validate_with_tree_sitter(content, filename, original_content)
-            return
-
-        # Fallback to node if node is available
-        node_exe = shutil.which("node")
-        log_step(f"JsTsValidator.validate: fallback node check path: {node_exe}")
-        if not node_exe:
-            self._validate_with_tree_sitter(content, filename, original_content)
-            return
-
-        is_ts = filename.endswith((".ts", ".tsx"))
-        suffix = f".patchitright_temp{Path(filename).suffix}"
-        temp_path = Path(filename).with_suffix(suffix)
-        log_step(f"JsTsValidator.validate: node checking via temp path {temp_path}")
-
-        cmd = [node_exe, "--experimental-strip-types", str(temp_path)] if is_ts else [node_exe, "--check", str(temp_path)]
-
-        try:
-            temp_path.parent.mkdir(parents=True, exist_ok=True)
-            # Check if original was valid
-            if original_content:
-                with open(temp_path, "w", encoding="utf-8", newline="") as f:
-                    f.write(original_content)
-                orig_process = subprocess.run(
-                    cmd,
-                    text=True,
-                    encoding="utf-8",
-                    capture_output=True,
-                    check=False,
-                    stdin=subprocess.DEVNULL,
-                    timeout=10
-                )
-                if orig_process.returncode != 0:
-                    log_step("JsTsValidator.validate: original failed node check, skipping")
-                    return
-
-            with open(temp_path, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
-            process = subprocess.run(
-                cmd,
-                text=True,
-                encoding="utf-8",
-                capture_output=True,
-                check=False,
-                stdin=subprocess.DEVNULL,
-                timeout=10
-            )
-            if process.returncode != 0:
-                err_msg = process.stderr.strip() if process.stderr else "Syntax Error"
-                # Convert to ASCII-safe representation to prevent Windows stdout encoding crashes
-                err_msg = err_msg.encode("ascii", errors="replace").decode("ascii")
-                # Only raise SyntaxValidationError if this is an actual syntax error (not a runtime ReferenceError/TypeError)
-                if "SyntaxError" not in err_msg and "ERR_INVALID_TYPESCRIPT_SYNTAX" not in err_msg:
-                    log_step(f"JsTsValidator.validate: ignoring runtime error during node check: {err_msg[:100]}")
-                    return
-                line, column = None, None
-                match = re.search(rf"{re.escape(temp_path.name)}:(\d+)(?::(\d+))?", err_msg)
-                if not match:
-                    match = re.search(r"\[stdin\]:(\d+)(?::(\d+))?", err_msg)
-                if match:
-                    line = int(match.group(1))
-                    if match.group(2):
-                        column = int(match.group(2))
-                caret_match = re.search(r"\n( *)\^\n", err_msg)
-                if caret_match:
-                    column = len(caret_match.group(1)) + 1
-                elif line and not column:
-                    lines = content.splitlines()
-                    if 1 <= line <= len(lines):
-                        column = len(lines[line - 1]) + 1
-                log_step(f"JsTsValidator.validate: raising node SyntaxValidationError for line={line}")
-                raise SyntaxValidationError(
-                    message=f"Node JS Syntax Error: {err_msg}",
-                    filename=filename,
-                    line=line,
-                    column=column
-                )
-        except SyntaxValidationError:
-            raise
-        except OSError as e:
-            log_step(f"JsTsValidator.validate: node execution failed: {e}")
-            self._validate_with_tree_sitter(content, filename, original_content)
-        finally:
-            self._cleanup_temp_path(temp_path)
-
-    def _validate_with_tsc(self, content: str, filename: str, original_content: str) -> None:
-        if not filename.endswith((".ts", ".tsx")):
-            return
-        tsc_cmd = self._get_tsc_command(filename)
-        if not tsc_cmd:
-            self._validate_with_node(content, filename, original_content)
-            return
-
-        suffix = f".patchitright_temp{Path(filename).suffix}"
-        temp_path = Path(filename).with_suffix(suffix)
-        try:
-            # Check original first
-            orig_process = self._run_tsc_check(tsc_cmd, temp_path, original_content)
-            if orig_process.returncode != 0:
-                err_output = ((orig_process.stderr or "") + (orig_process.stdout or "")).lower()
-                missing_markers = ("not found", "error code", "could not determine executable", "cannot find", "this is not the tsc command", "npm install typescript")
-                if not re.search(r"error\s+ts\d+:", err_output) and any(m in err_output for m in missing_markers):
-                    self._validate_with_node(content, filename, original_content)
-                    return
-                orig_err_msg = orig_process.stdout or orig_process.stderr or ""
-                if self._parse_tsc_error(orig_err_msg, temp_path.name, filename) is not None:
-                    log_step("JsTsValidator.validate: original failed tsc syntax check, skipping validation")
-                    return
-
-            # Check new content
-            process = self._run_tsc_check(tsc_cmd, temp_path, content)
-            if process.returncode != 0:
-                err_msg = process.stdout or process.stderr or ""
-                syntax_err = self._parse_tsc_error(err_msg, temp_path.name, filename)
-                if syntax_err is not None:
-                    log_step("JsTsValidator.validate: raising tsc SyntaxValidationError")
-                    raise syntax_err
-        except SyntaxValidationError:
-            raise
-        except (OSError, subprocess.SubprocessError) as e:
-            log_step(f"JsTsValidator.validate: tsc execution failed: {e}. Falling back to node check...")
-            self._validate_with_node(content, filename, original_content)
-        finally:
-            if temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except Exception:
-                    pass
-
     def validate(self, content: str, filename: str, original_content: str = "") -> None:
         log_step(f"JsTsValidator.validate: starting for {filename}...")
         biome_cmd = self._get_biome_command(filename)
@@ -550,13 +303,9 @@ class JsTsValidator(BaseValidator):
                 self._validate_with_biome(biome_cmd, content, filename, original_content)
                 return
             except BiomeRunnerError as e:
-                log_step(f"JsTsValidator.validate: Biome runner failed: {e}. Falling back to node/tsc check...")
-        
-        # Fallback to node or tsc
-        if filename.endswith((".ts", ".tsx")):
-            self._validate_with_tsc(content, filename, original_content)
-        else:
-            self._validate_with_node(content, filename, original_content)
+                log_step(f"JsTsValidator.validate: Biome runner failed: {e}. Falling back to tree-sitter check...")
+
+        self._validate_with_tree_sitter(content, filename, original_content)
 
     def lint(self, content: str, filename: str, ignore_format: bool = False, ignore_codesmell: bool = False) -> list[str]:
         log_step(f"JsTsValidator.lint: starting for {filename} (ignore_format={ignore_format}, ignore_codesmell={ignore_codesmell})...")
