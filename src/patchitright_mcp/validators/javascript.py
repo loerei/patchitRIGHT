@@ -1,4 +1,4 @@
-import os
+import re
 import shutil
 import subprocess
 import sys
@@ -7,6 +7,8 @@ from .base import BaseValidator
 from .errors import SyntaxValidationError
 from ..body_parser import detect_language, is_treesitter_size_exceeded
 from ..utils_log import log_step
+
+_WIN_CMD_META_RE = re.compile(r'[&|<>^%!"\r\n]')
 
 def _clean_biome_output(text: str) -> str:
     replacements = {
@@ -134,26 +136,32 @@ class JsTsValidator(BaseValidator):
             return []
         
         biome_exe, base_args = biome_cmd
-        suffix = f".patchitright_temp{Path(filename).suffix}"
-        temp_path = Path(filename).with_suffix(suffix)
-        log_step(f"JsTsValidator.lint: using temp path {temp_path}")
+        project_root = self._resolve_project_root(filename)
+        stdin_path = filename
+        if sys.platform == "win32" and biome_exe.lower().endswith((".cmd", ".bat")):
+            if _WIN_CMD_META_RE.search(filename):
+                ext = Path(filename).suffix.lower()
+                stdin_path = f"stdin{ext}" if re.fullmatch(r"\.[a-z0-9]+", ext) else "stdin.js"
+                log_step(f"JsTsValidator.lint: sanitized stdin-file-path to {stdin_path}")
+
         try:
-            with open(temp_path, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
-            log_step(f"JsTsValidator.lint: running check with {biome_exe}...")
+            log_step(f"JsTsValidator.lint: running {mode} via stdin with {biome_exe}...")
             process = subprocess.run(
-                [biome_exe] + base_args + [str(temp_path)],
+                [biome_exe, *base_args, f"--stdin-file-path={stdin_path}"],
+                input=content,
                 text=True,
                 capture_output=True,
                 check=False,
-                shell=(os.name == 'nt'),
                 encoding="utf-8",
-                stdin=subprocess.DEVNULL,
-                timeout=10
+                errors="replace",
+                cwd=project_root,
+                timeout=10,
+                shell=False,
             )
             log_step(f"JsTsValidator.lint: check completed with code={process.returncode}")
             output = process.stderr or process.stdout
             warnings = []
+            display_name = Path(filename).name if filename else "stdin"
             if output:
                 for line in output.splitlines():
                     # Preserve indentation spaces (which are important for alignment)
@@ -161,26 +169,21 @@ class JsTsValidator(BaseValidator):
                     line = line.rstrip()
                     if not line.strip() or "\u2501\u2501" in line or "Found" in line or "Checked" in line or "emitted" in line:
                         continue
-                    
+
                     # Skip package manager/runner logs that are not actual linter warnings
                     lower_line = line.lower().strip()
                     if lower_line.startswith(("npm error", "npm err!", "npm warn", "pnpm err!", "pnpm warn", "yarn error", "yarn warn")):
                         continue
 
-                    # Clean up the temp filename from warnings
-                    line = line.replace(temp_path.name, Path(filename).name)
+                    # Normalize <stdin> or sanitized stdin_path references to target basename
+                    line = line.replace("<stdin>", display_name)
+                    if stdin_path != filename and stdin_path in line:
+                        line = line.replace(stdin_path, display_name)
                     # Convert to ASCII-safe representation (preserving normal spaces)
                     line = _clean_biome_output(line)
                     warnings.append(line)
             log_step(f"JsTsValidator.lint: returning {len(warnings)} warnings")
             return warnings
-        except OSError as e:
+        except (OSError, subprocess.SubprocessError) as e:
             log_step(f"JsTsValidator.lint: biome execution failed: {e}")
-        finally:
-            if temp_path.exists():
-                try:
-                    temp_path.unlink()
-                    log_step("JsTsValidator.lint: deleted temp path")
-                except Exception as e:
-                    log_step(f"JsTsValidator.lint: failed to delete temp path: {e}")
         return []
