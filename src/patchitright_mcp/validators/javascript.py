@@ -2,17 +2,11 @@ import os
 import shutil
 import subprocess
 import sys
-import json
-import re
 from pathlib import Path
 from .base import BaseValidator
 from .errors import SyntaxValidationError
 from ..body_parser import detect_language, is_treesitter_size_exceeded
 from ..utils_log import log_step
-
-class BiomeRunnerError(Exception):
-    """Exception raised when Biome fails to run due to launcher, installation, or cache errors."""
-    pass
 
 def _clean_biome_output(text: str) -> str:
     replacements = {
@@ -33,7 +27,7 @@ def _clean_biome_output(text: str) -> str:
     return text.encode("ascii", errors="ignore").decode("ascii")
 
 class JsTsValidator(BaseValidator):
-    """Validator adapter for JavaScript and TypeScript using local Biome or tree-sitter fallback."""
+    """Validator adapter for JavaScript and TypeScript using in-memory tree-sitter validation and local Biome linting."""
 
     def _resolve_project_root(self, filename: str) -> Path:
         target_dir = Path(filename).resolve().parent if filename else Path.cwd()
@@ -67,201 +61,20 @@ class JsTsValidator(BaseValidator):
         log_step("JsTsValidator: No local biome binary found")
         return None
 
-    def _parse_biome_json(self, output: str) -> tuple[dict | None, bool]:
-        """Attempt to parse output as structured JSON. Returns (data, success)."""
-        try:
-            json_start = output.find('{')
-            json_end = output.rfind('}')
-            if json_start != -1 and json_end != -1 and json_end > json_start:
-                data = json.loads(output[json_start:json_end+1])
-                return data, True
-        except Exception:
-            pass
-        return None, False
-
-    def _find_json_syntax_error(self, diagnostics: list) -> dict | None:
-        """Find the earliest syntax error diagnostic in the list, if any."""
-        syntax_errors = [
-            d for d in diagnostics
-            if d.get("category", "").startswith("parse") or d.get("category", "").startswith("syntax")
-        ]
-        if not syntax_errors:
-            return None
-        
-        # Sort syntax errors so the earliest in the file is selected
-        def get_sort_key(d):
-            loc = d.get("location", {})
-            start = loc.get("start") or loc.get("range", {}).get("start", {})
-            line_val = start.get("line") if start else None
-            col_val = start.get("column") if start else None
-            return (line_val if line_val is not None else 999999, col_val if col_val is not None else 999999)
-        
-        syntax_errors.sort(key=get_sort_key)
-        return syntax_errors[0]
-
-    def _find_text_syntax_error(self, output: str, temp_name: str) -> tuple[str, int | None, int | None] | None:
-        """Fallback check for syntax errors in plain-text output."""
-        if ("pars" in output.lower() or "syntax" in output.lower() or "error[" in output.lower()) and "error[lint/" not in output.lower():
-            clean_lines = [
-                l.strip() for l in output.splitlines()
-                if l.strip() and "━━" not in l
-            ]
-            err_line = clean_lines[0] if clean_lines else "Unknown parse error"
-            err_line = _clean_biome_output(err_line)
-            line, column = None, None
-            match = re.search(rf"{re.escape(temp_name)}:(\d+):(\d+)", output)
-            if match:
-                line = int(match.group(1))
-                column = int(match.group(2))
-            return err_line, line, column
-        return None
-
-    def _cleanup_temp_path(self, temp_path: Path) -> None:
-        """Clean up the temporary validation file."""
-        if temp_path.exists():
-            try:
-                temp_path.unlink()
-                log_step("JsTsValidator.validate: deleted temp path")
-            except Exception as e:
-                log_step(f"JsTsValidator.validate: failed to delete temp path: {e}")
-
-    def _extract_json_error_details(self, err: dict) -> tuple[str, int | None, int | None]:
-        """Extract error message, line, and column from JSON diagnostic."""
-        err_line = err.get("description") or err.get("message", "Syntax error")
-        err_line = _clean_biome_output(err_line)
-        line, column = None, None
-        location = err.get("location", {})
-        if location:
-            start_pos = location.get("start") or location.get("range", {}).get("start", {})
-            if start_pos:
-                line = start_pos.get("line")
-                column = start_pos.get("column")
-        return err_line, line, column
-
-    def _is_orig_output_invalid(self, orig_output: str, temp_name: str) -> bool:
-        """Helper to determine if the original output contains syntax errors."""
-        data, json_parsed_successfully = self._parse_biome_json(orig_output)
-        if json_parsed_successfully:
-            diagnostics = data.get("diagnostics", []) if data else []
-            return self._find_json_syntax_error(diagnostics) is not None
-        return self._find_text_syntax_error(orig_output, temp_name) is not None
-
-    def _check_original_validity(self, biome_exe: str, base_args: list[str], temp_path: Path, original_content: str) -> bool:
-        """Return True if original content has syntax errors, indicating we should skip validation."""
-        log_step("JsTsValidator.validate: writing original content to temp path...")
-        with open(temp_path, "w", encoding="utf-8", newline="") as f:
-            f.write(original_content)
-        log_step(f"JsTsValidator.validate: running orig check with {biome_exe}...")
-        try:
-            orig_process = subprocess.run(
-                [biome_exe] + base_args + ["--reporter=json", str(temp_path)],
-                text=True,
-                capture_output=True,
-                check=False,
-                shell=(os.name == 'nt'),
-                encoding="utf-8",
-                stdin=subprocess.DEVNULL,
-                timeout=20
-            )
-            log_step(f"JsTsValidator.validate: orig check done. Code={orig_process.returncode}")
-            if orig_process.returncode != 0:
-                orig_output = (orig_process.stdout or "") + "\n" + (orig_process.stderr or "")
-                if self._is_orig_output_invalid(orig_output, temp_path.name):
-                    log_step("JsTsValidator.validate: original content has syntax error, skipping validation")
-                    return True
-        except (OSError, subprocess.SubprocessError) as e:
-            log_step(f"JsTsValidator.validate: biome original check failed: {e}")
-        return False
-
-    def _parse_biome_error(self, output: str, temp_name: str, filename: str) -> SyntaxValidationError | None:
-        """Parse Biome output for syntax error diagnostics and return SyntaxValidationError if found."""
-        is_syntax_err = False
-        err_line = "Unknown parse error"
-        line, column = None, None
-
-        # Attempt to parse as structured JSON
-        data, json_parsed_successfully = self._parse_biome_json(output)
-        if json_parsed_successfully:
-            diagnostics = data.get("diagnostics", []) if data else []
-            err = self._find_json_syntax_error(diagnostics)
-            if err:
-                is_syntax_err = True
-                err_line, line, column = self._extract_json_error_details(err)
-        else:
-            # Fallback to plain text check
-            text_err = self._find_text_syntax_error(output, temp_name)
-            if text_err:
-                is_syntax_err = True
-                err_line, line, column = text_err
-
-        if is_syntax_err:
-            return SyntaxValidationError(
-                message=f"Biome Syntax Error: {err_line}",
-                filename=filename,
-                line=line,
-                column=column
-            )
-        return None
-
-    def _validate_with_biome(self, biome_cmd: tuple[str, list[str]], content: str, filename: str, original_content: str) -> None:
-        biome_exe, base_args = biome_cmd
-        # Create a temporary file next to the target file to get full diagnostics (Biome stdin does not output line/col)
-        # Keep the original extension so that Biome/linter processes it correctly
-        suffix = f".patchitright_temp{Path(filename).suffix}"
-        temp_path = Path(filename).with_suffix(suffix)
-        log_step(f"JsTsValidator.validate: using temp path {temp_path}")
-        try:
-            if self._check_original_validity(biome_exe, base_args, temp_path, original_content):
-                return
-
-            # Check new
-            log_step("JsTsValidator.validate: writing new content to temp path...")
-            with open(temp_path, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
-            log_step(f"JsTsValidator.validate: running new check with {biome_exe}...")
-            process = subprocess.run(
-                [biome_exe] + base_args + ["--reporter=json", str(temp_path)],
-                text=True,
-                capture_output=True,
-                check=False,
-                shell=(os.name == 'nt'),
-                encoding="utf-8",
-                stdin=subprocess.DEVNULL,
-                timeout=20
-            )
-            log_step(f"JsTsValidator.validate: new check done. Code={process.returncode}")
-            # Biome formats syntax errors in stderr/stdout with "pars" or "error"
-            if process.returncode != 0:
-                output = (process.stdout or "") + "\n" + (process.stderr or "")
-                err = self._parse_biome_error(output, temp_path.name, filename)
-                if err:
-                    log_step(f"JsTsValidator.validate: raising SyntaxValidationError for line={err.line} col={err.column}")
-                    raise err
-                else:
-                    # Non-zero exit code but no syntax error parsed -> launcher / package runner error
-                    raise BiomeRunnerError("Biome failed to run (non-zero exit code, no syntax errors parsed)")
-        except SyntaxValidationError:
-            raise
-        except (OSError, subprocess.SubprocessError) as e:
-            log_step(f"JsTsValidator.validate: biome execution failed: {e}")
-            raise BiomeRunnerError(f"Biome execution failed: {e}") from e
-        finally:
-            self._cleanup_temp_path(temp_path)
-        log_step("JsTsValidator.validate: Biome check finished successfully")
-
     def _find_first_tree_sitter_error(self, node) -> tuple[int, int] | None:
         """Return 1-indexed (line, column) of the first ERROR or MISSING node."""
-        if node.type == "ERROR" or node.is_missing:
-            return node.start_point[0] + 1, node.start_point[1] + 1
-        for child in node.children:
-            if child.has_error:
-                found = self._find_first_tree_sitter_error(child)
-                if found is not None:
-                    return found
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if current.type == "ERROR" or current.is_missing:
+                return current.start_point[0] + 1, current.start_point[1] + 1
+            for child in reversed(current.children):
+                if child.has_error:
+                    stack.append(child)
         return None
 
     def _validate_with_tree_sitter(self, content: str, filename: str, original_content: str = "") -> None:
-        """In-process syntax fallback using tree-sitter when Biome is unavailable or unsupported."""
+        """In-memory syntax validation using tree-sitter."""
         if is_treesitter_size_exceeded(content):
             log_step("JsTsValidator.validate: content exceeds tree-sitter size limit, skipping validation")
             return
@@ -274,6 +87,10 @@ class JsTsValidator(BaseValidator):
             log_step(f"JsTsValidator.validate: tree-sitter unavailable ({e}), skipping")
             return
 
+        tree = parser.parse(content.encode("utf-8"))
+        if not tree.root_node.has_error:
+            return
+
         if original_content:
             if is_treesitter_size_exceeded(original_content):
                 log_step("JsTsValidator.validate: original content exceeds tree-sitter size limit, skipping validation")
@@ -283,28 +100,18 @@ class JsTsValidator(BaseValidator):
                 log_step("JsTsValidator.validate: original failed tree-sitter check, skipping validation")
                 return
 
-        tree = parser.parse(content.encode("utf-8"))
-        if tree.root_node.has_error:
-            loc = self._find_first_tree_sitter_error(tree.root_node)
-            line, column = loc if loc is not None else (1, 1)
-            log_step(f"JsTsValidator.validate: raising tree-sitter SyntaxValidationError at {line}:{column}")
-            raise SyntaxValidationError(
-                message=f"Tree-sitter JS/TS Syntax Error ({lang}) near line {line}, column {column}",
-                filename=filename,
-                line=line,
-                column=column,
-            )
+        loc = self._find_first_tree_sitter_error(tree.root_node)
+        line, column = loc if loc is not None else (1, 1)
+        log_step(f"JsTsValidator.validate: raising tree-sitter SyntaxValidationError at {line}:{column}")
+        raise SyntaxValidationError(
+            message=f"Tree-sitter JS/TS Syntax Error ({lang}) near line {line}, column {column}",
+            filename=filename,
+            line=line,
+            column=column,
+        )
 
     def validate(self, content: str, filename: str, original_content: str = "") -> None:
         log_step(f"JsTsValidator.validate: starting for {filename}...")
-        biome_cmd = self._get_biome_command(filename)
-        if biome_cmd:
-            try:
-                self._validate_with_biome(biome_cmd, content, filename, original_content)
-                return
-            except BiomeRunnerError as e:
-                log_step(f"JsTsValidator.validate: Biome runner failed: {e}. Falling back to tree-sitter check...")
-
         self._validate_with_tree_sitter(content, filename, original_content)
 
     def lint(self, content: str, filename: str, ignore_format: bool = False, ignore_codesmell: bool = False) -> list[str]:
