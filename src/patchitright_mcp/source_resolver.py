@@ -5,11 +5,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from .line_matcher import _resolve_ast_boundaries
 from .transaction import read_file_snapshot
-from .validators import SyntaxValidationError, ValidationService
 from .workspace import Workspace
 
 
@@ -24,10 +23,32 @@ class ResolvedSource:
     is_sliced: bool
     is_binary: bool
     original_bytes: Optional[bytes] = None
+    start_line: Optional[int] = None
+    end_line: Optional[int] = None
+    start_anchor: Optional[str] = None
+    end_anchor: Optional[str] = None
     source_modified_content: Optional[str] = None
     source_action: Optional[str] = None
     warnings: list[str] = field(default_factory=list)
     suggestion: str = ""
+
+
+def build_cut_source_replacements(slices: list[ResolvedSource]) -> list[dict[str, Any]]:
+    """Convert cut_source ResolvedSource slices into patch_applier replacement dicts."""
+    replacements: list[dict[str, Any]] = []
+    for s in slices:
+        entry: dict[str, Any] = {
+            "start_line": s.start_line,
+            "end_line": s.end_line,
+            "replace_content": "",
+            "line_filter": s.start_line,
+        }
+        if s.start_anchor is not None:
+            entry["start_anchor"] = s.start_anchor
+        if s.end_anchor is not None:
+            entry["end_anchor"] = s.end_anchor
+        replacements.append(entry)
+    return replacements
 
 
 def resolve_source_slice(
@@ -186,34 +207,6 @@ def resolve_source_slice(
     if is_crlf:
         extracted = extracted.replace("\n", "\r\n")
 
-    source_modified_content: Optional[str] = None
-    source_warnings: list[str] = []
-    source_suggestion = ""
-    if cut_source:
-        remaining_lines = lines[: start_l - 1] + lines[end_l:]
-        remaining_text = "\n".join(remaining_lines)
-        if is_crlf:
-            remaining_text = remaining_text.replace("\n", "\r\n")
-
-        if not bypass_validation:
-            validator = ValidationService()
-            try:
-                validator.validate_file(norm_source, remaining_text, decoded_text)
-            except SyntaxValidationError as err:
-                return None, {
-                    "error": f"Syntax Error in source_file '{norm_source}' after cut_source: {err}",
-                    "filename": err.filename,
-                    "line": err.line,
-                    "column": err.column,
-                }
-            raw_warnings = validator.lint_file(norm_source, remaining_text)
-            source_warnings = ValidationService.filter_warnings(raw_warnings)
-            if source_warnings:
-                from .self_mod_safety import _get_linter_suggestion
-                source_suggestion = _get_linter_suggestion(norm_source)
-
-        source_modified_content = remaining_text
-
     return ResolvedSource(
         source_file=norm_source,
         source_path=source_path,
@@ -222,8 +215,12 @@ def resolve_source_slice(
         is_sliced=True,
         is_binary=False,
         original_bytes=snapshot.raw_bytes,
-        source_modified_content=source_modified_content,
+        start_line=start_l,
+        end_line=end_l,
+        start_anchor=source_start_anchor,
+        end_anchor=source_end_anchor,
+        source_modified_content=None,
         source_action="patch" if cut_source else None,
-        warnings=source_warnings,
-        suggestion=source_suggestion,
+        warnings=[],
+        suggestion="",
     ), None

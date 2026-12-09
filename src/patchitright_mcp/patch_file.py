@@ -20,7 +20,7 @@ from .self_mod_safety import (
     run_startup_recovery,
     trigger_jcodemunch_sync,
 )
-from .source_resolver import ResolvedSource, resolve_source_slice
+from .source_resolver import ResolvedSource, build_cut_source_replacements, resolve_source_slice
 from .transaction import FileTransaction, read_file_snapshot
 from .tx_executor import (
     execute_file_plan,
@@ -503,6 +503,9 @@ def _append_source_mutations(
     original_contents: dict[str, Union[str, bytes]],
     modifications: dict[Path, Optional[Union[str, bytes]]],
     processed_files: list[dict[str, Any]],
+    cwd: Path,
+    storage_path: Optional[str] = None,
+    bypass_validation: bool = False,
 ) -> Optional[dict]:
     """Attach cut_source/delete_source mutations to transaction plan."""
     for source_path, resolved in source_mutations.items():
@@ -530,19 +533,39 @@ def _append_source_mutations(
                 "engine": None,
             })
         else:
-            modifications[source_path] = resolved.source_modified_content
+            assert isinstance(resolved.original_content, str)
+            cut_replacements = build_cut_source_replacements([resolved])
+            patched_source, occurrences, warnings, suggestion, err, engine = _process_single_file_in_memory(
+                target_file=resolved.source_file,
+                target_path=source_path,
+                file_content=resolved.original_content,
+                bypass_validation=bypass_validation,
+                cwd=cwd,
+                storage_path=storage_path,
+                replacements=cut_replacements,
+            )
+            if err:
+                if isinstance(err, dict):
+                    err_msg = str(err.get("error", ""))
+                    if "Syntax Error:" in err_msg:
+                        wrapped = dict(err)
+                        detail = err_msg.split("Syntax Error:", 1)[1].strip()
+                        wrapped["error"] = f"Syntax Error in source_file '{resolved.source_file}' after cut_source: {detail}"
+                        return _create_error_response(wrapped, target_file=resolved.source_file)
+                return _create_error_response(err, target_file=resolved.source_file)
+            modifications[source_path] = patched_source
             processed_files.append({
                 "target_file": resolved.source_file,
                 "target_path": source_path,
-                "patched_content": resolved.source_modified_content,
+                "patched_content": patched_source,
                 "file_content": resolved.original_content,
                 "file_exists": True,
                 "action": "patch",
                 "is_binary": False,
-                "occurrences": 1,
-                "warnings": resolved.warnings,
-                "suggestion": resolved.suggestion,
-                "engine": None,
+                "occurrences": occurrences,
+                "warnings": warnings,
+                "suggestion": suggestion,
+                "engine": engine,
             })
     return None
 
@@ -850,6 +873,9 @@ def patch_file(  # noqa: C901 # NOSONAR
         original_contents=original_contents,
         modifications=modifications,
         processed_files=processed_files,
+        cwd=cwd,
+        storage_path=storage_path,
+        bypass_validation=bypass_validation,
     )
     if src_conflict:
         return src_conflict
@@ -974,6 +1000,9 @@ def write_file(
         original_contents=original_contents,
         modifications=modifications,
         processed_files=processed_files,
+        cwd=cwd,
+        storage_path=storage_path,
+        bypass_validation=bypass_validation,
     )
     if src_conflict:
         return src_conflict
