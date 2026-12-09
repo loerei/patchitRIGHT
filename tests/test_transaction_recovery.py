@@ -674,3 +674,104 @@ def test_all_transaction_and_self_mod_writers_route_through_fs_atomic(tmp_path):
         assert f_delayed.read_text() == "delayed via atomic"
 
     assert not list(ws.rglob("*.patchitright.tmp"))
+
+
+def test_register_file_with_explicit_snapshot_bytes_and_none(tmp_path):
+    """register_file with explicit original_bytes or None computes lock hash without reading disk."""
+    ws = tmp_path / "ws_snap_reg"
+    ws.mkdir()
+
+    existing = ws / "file.txt"
+    existing.write_bytes(b"v2")
+
+    created_concurrently = ws / "new.txt"
+    created_concurrently.write_bytes(b"appeared")
+
+    tx = FileTransaction(ws)
+    with patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes must not be called")):
+        content_existing = tx.register_file(existing, original_bytes=b"v1")
+        content_missing = tx.register_file(created_concurrently, original_bytes=None)
+
+    assert content_existing == "v1"
+    assert content_missing == ""
+
+    ok, conflict_path = tx.check_optimistic_locking()
+    assert ok is False
+    assert conflict_path == existing.resolve()
+
+    # Check None snapshot conflict independently
+    tx2 = FileTransaction(ws)
+    with patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes must not be called")):
+        tx2.register_file(created_concurrently, original_bytes=None)
+    ok2, conflict_path2 = tx2.check_optimistic_locking()
+    assert ok2 is False
+    assert conflict_path2 == created_concurrently.resolve()
+
+
+def test_read_file_snapshot_contract_and_cache(tmp_path, monkeypatch):
+    """read_file_snapshot handles missing, UTF-8, binary/non-UTF-8, mixed-mode cache, path aliases, and OSError."""
+    from patchitright_mcp.transaction import FileSnapshot, read_file_snapshot
+
+    # 1. Missing file
+    cache: dict[str, bytes | None] = {}
+    missing_path = tmp_path / "does_not_exist.txt"
+    snap, err = read_file_snapshot(missing_path, raw_bytes_cache=cache)
+    assert err is None
+    assert snap == FileSnapshot(raw_bytes=None, content="", exists=False, is_binary=False)
+    assert cache[os.path.normcase(str(missing_path.resolve()))] is None
+
+    # 2. Existing UTF-8 text file read in a single read_bytes() call
+    sample = tmp_path / "sample.txt"
+    sample.write_bytes(b"hello\r\nworld\n")
+    real_read_bytes = Path.read_bytes
+    read_count = {"n": 0}
+
+    def _counting_read_bytes(self_path: Path):
+        read_count["n"] += 1
+        return real_read_bytes(self_path)
+
+    alias_cache: dict[str, bytes | None] = {}
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    with patch.object(Path, "read_bytes", _counting_read_bytes):
+        s_rel, err1 = read_file_snapshot(Path("sample.txt"), raw_bytes_cache=alias_cache)
+        s_abs, err2 = read_file_snapshot(sample, raw_bytes_cache=alias_cache)
+        s_case, err3 = read_file_snapshot(Path("SAMPLE.TXT"), raw_bytes_cache=alias_cache)
+
+    assert err1 is None and err2 is None and err3 is None
+    assert read_count["n"] == 1
+    assert s_rel == FileSnapshot(raw_bytes=b"hello\r\nworld\n", content="hello\r\nworld\n", exists=True, is_binary=False)
+    assert s_abs == s_rel
+    assert s_case == s_rel
+
+    # 3. Non-UTF-8 and NUL-byte files under both allow_binary=True and allow_binary=False sharing one cache
+    non_utf8 = tmp_path / "non_utf8.bin"
+    non_utf8.write_bytes(b"\xff\xfe")
+    nul_file = tmp_path / "nul.bin"
+    nul_file.write_bytes(b"a\x00b")
+
+    mixed_cache: dict[str, bytes | None] = {}
+    read_count["n"] = 0
+    with patch.object(Path, "read_bytes", _counting_read_bytes):
+        s_non_bin, e1 = read_file_snapshot(non_utf8, allow_binary=True, raw_bytes_cache=mixed_cache)
+        s_non_txt, e2 = read_file_snapshot(non_utf8, allow_binary=False, raw_bytes_cache=mixed_cache)
+        s_nul_bin, e3 = read_file_snapshot(nul_file, allow_binary=True, raw_bytes_cache=mixed_cache)
+        s_nul_txt, e4 = read_file_snapshot(nul_file, allow_binary=False, raw_bytes_cache=mixed_cache)
+
+    assert e1 is None and e2 is None and e3 is None and e4 is None
+    assert read_count["n"] == 2
+    assert s_non_bin == FileSnapshot(raw_bytes=b"\xff\xfe", content=b"\xff\xfe", exists=True, is_binary=True)
+    assert s_non_txt == FileSnapshot(
+        raw_bytes=b"\xff\xfe", content=b"\xff\xfe".decode("utf-8", errors="replace"), exists=True, is_binary=False
+    )
+    assert s_nul_bin == FileSnapshot(raw_bytes=b"a\x00b", content=b"a\x00b", exists=True, is_binary=True)
+    assert s_nul_txt == FileSnapshot(raw_bytes=b"a\x00b", content="a\x00b", exists=True, is_binary=True)
+
+    # 4. Non-FileNotFoundError OSError (reading a directory) returns (None, err_dict) without caching
+    dir_path = tmp_path / "a_dir"
+    dir_path.mkdir()
+    err_cache: dict[str, bytes | None] = {}
+    s_dir, err_dir = read_file_snapshot(dir_path, raw_bytes_cache=err_cache)
+    assert s_dir is None
+    assert err_dir is not None and "error" in err_dir
+    assert err_cache == {}
