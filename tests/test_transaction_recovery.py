@@ -564,12 +564,23 @@ def test_absolute_backup_posix_and_shutdown_cancellation(tmp_path):
     time.sleep(0.05)
     assert not f_cancel.exists()
 
+    import threading
+
+    cleanup_done = threading.Event()
     tx = FileTransaction(tmp_path)
     tx.register_file(f_cancel)
     tx.write_backups()
+    real_cleanup = tx.cleanup
+
+    def _wrapped_cleanup():
+        real_cleanup()
+        cleanup_done.set()
+
+    tx.cleanup = _wrapped_cleanup
     _commit_transaction_with_delay(tx, {f_cancel: "should not be written"}, delay=1.0)
-    time.sleep(0.05)
+    assert cleanup_done.wait(timeout=2.0)
     assert not f_cancel.exists()
+    assert not (tmp_path / FileTransaction.BACKUP_DIR).exists()
 
     _SHUTDOWN_EVENT.clear()
 
@@ -775,3 +786,149 @@ def test_read_file_snapshot_contract_and_cache(tmp_path, monkeypatch):
     assert s_dir is None
     assert err_dir is not None and "error" in err_dir
     assert err_cache == {}
+
+
+def test_commit_or_defer_cleanup_on_rollback_success_and_failure(tmp_path, capsys):
+    """_commit_or_defer_transaction cleans up .patchitRIGHT on clean rollback, preserves it on rollback failure."""
+    from patchitright_mcp.fs_atomic import atomic_write_text as real_atomic_write_text
+
+    # 1. Clean rollback on second file failure -> .patchitRIGHT removed so future file survives startup recovery
+    ws1 = tmp_path / "ws_rb_ok"
+    ws1.mkdir()
+    f_exist = ws1 / "exist.txt"
+    f_exist.write_text("orig")
+    f_new = ws1 / "new.txt"
+
+    tx1 = FileTransaction(ws1)
+    tx1.register_file(f_exist)
+    tx1.register_file(f_new)
+    tx1.write_backups()
+
+    calls = {"n": 0}
+
+    def _fail_second(path, content, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real_atomic_write_text(path, content, *args, **kwargs)
+
+    with patch("patchitright_mcp.transaction.atomic_write_text", side_effect=_fail_second):
+        err = _commit_or_defer_transaction(tx1, {f_exist: "dirty", f_new: "created"})
+
+    assert err is not None and "Failed to commit transaction" in err["error"]
+    assert f_exist.read_text() == "orig"
+    assert not (ws1 / FileTransaction.BACKUP_DIR).exists()
+
+    # Subsequent user file at f_new survives startup recovery (no stale .missing marker)
+    f_new.write_text("user created later")
+    FileTransaction.run_startup_recovery(ws1)
+    assert f_new.read_text() == "user created later"
+
+    # 2. Rollback failure -> .patchitRIGHT preserved and warning emitted to stderr (stdout empty)
+    ws2 = tmp_path / "ws_rb_fail"
+    ws2.mkdir()
+    f_exist2 = ws2 / "exist2.txt"
+    f_exist2.write_text("orig2")
+    f_new2 = ws2 / "new2.txt"
+
+    tx2 = FileTransaction(ws2)
+    tx2.register_file(f_exist2)
+    tx2.register_file(f_new2)
+    tx2.write_backups()
+
+    calls2 = {"n": 0}
+
+    def _fail_second2(path, content, *args, **kwargs):
+        calls2["n"] += 1
+        if calls2["n"] == 2:
+            raise OSError("disk full 2")
+        return real_atomic_write_text(path, content, *args, **kwargs)
+
+    with (
+        patch("patchitright_mcp.transaction.atomic_write_text", side_effect=_fail_second2),
+        patch("patchitright_mcp.transaction.atomic_write_bytes", side_effect=PermissionError("locked")),
+    ):
+        err2 = _commit_or_defer_transaction(tx2, {f_exist2: "dirty2", f_new2: "created2"})
+
+    assert err2 is not None
+    assert (ws2 / FileTransaction.BACKUP_DIR).exists()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[PATCHITRIGHT] Warning: Rollback failed for 'exist2.txt'" in captured.err
+
+
+def test_commit_transaction_with_delay_failure_diagnostics_and_cleanup(tmp_path, capsys):
+    """_commit_transaction_with_delay handles rollback_succeeded=True/False and thread-start failure cleanly."""
+    import threading
+    from patchitright_mcp.self_mod_safety import _SHUTDOWN_EVENT
+
+    _SHUTDOWN_EVENT.clear()
+
+    # 1. commit() raises OSError with last_rollback_succeeded=True -> cleanup runs, stderr warning
+    ws1 = tmp_path / "ws_delay_ok"
+    ws1.mkdir()
+    f1 = ws1 / "a.txt"
+    f1.write_text("v1")
+    tx1 = FileTransaction(ws1)
+    tx1.register_file(f1)
+    tx1.write_backups()
+    done1 = threading.Event()
+    real_cleanup1 = tx1.cleanup
+
+    def _cleanup1():
+        real_cleanup1()
+        done1.set()
+
+    def _commit_fail_rb_ok(_mods):
+        tx1.last_rollback_succeeded = True
+        raise OSError("commit boom 1")
+
+    tx1.cleanup = _cleanup1
+    tx1.commit = _commit_fail_rb_ok
+    _commit_transaction_with_delay(tx1, {f1: "v2"}, delay=0.0)
+    assert done1.wait(timeout=2.0)
+    assert not (ws1 / FileTransaction.BACKUP_DIR).exists()
+    cap1 = capsys.readouterr()
+    assert cap1.out == ""
+    assert "[PATCHITRIGHT] Warning: Deferred transaction commit failed (rollback_succeeded=True)" in cap1.err
+
+    # 2. commit() raises OSError with last_rollback_succeeded=False -> .patchitRIGHT preserved, stderr warning
+    ws2 = tmp_path / "ws_delay_fail"
+    ws2.mkdir()
+    f2 = ws2 / "b.txt"
+    f2.write_text("v1")
+    tx2 = FileTransaction(ws2)
+    tx2.register_file(f2)
+    tx2.write_backups()
+    done2 = threading.Event()
+
+    def _commit_fail_rb_bad(_mods):
+        tx2.last_rollback_succeeded = False
+        done2.set()
+        raise OSError("commit boom 2")
+
+    tx2.commit = _commit_fail_rb_bad
+    _commit_transaction_with_delay(tx2, {f2: "v2"}, delay=0.0)
+    assert done2.wait(timeout=2.0)
+    time.sleep(0.05)
+    assert (ws2 / FileTransaction.BACKUP_DIR).exists()
+    cap2 = capsys.readouterr()
+    assert cap2.out == ""
+    assert "[PATCHITRIGHT] Warning: Deferred transaction commit failed (rollback_succeeded=False)" in cap2.err
+
+    # 3. threading.Thread.start raises RuntimeError -> .patchitRIGHT removed, stderr warning
+    ws3 = tmp_path / "ws_delay_thread_err"
+    ws3.mkdir()
+    f3 = ws3 / "c.txt"
+    f3.write_text("v1")
+    tx3 = FileTransaction(ws3)
+    tx3.register_file(f3)
+    tx3.write_backups()
+
+    with patch("threading.Thread.start", side_effect=RuntimeError("cannot start thread")):
+        _commit_transaction_with_delay(tx3, {f3: "v2"}, delay=0.0)
+
+    assert not (ws3 / FileTransaction.BACKUP_DIR).exists()
+    cap3 = capsys.readouterr()
+    assert cap3.out == ""
+    assert "[PATCHITRIGHT] Warning: Failed to start deferred transaction commit thread" in cap3.err
