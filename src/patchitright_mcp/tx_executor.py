@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import difflib
-import os
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -12,19 +11,6 @@ from .retry_stash import is_current_op_cancelled
 from .run_cache import get_cache
 from .self_mod_safety import _commit_or_defer_transaction
 from .transaction import FileTransaction
-
-
-def resolve_common_workspace_root(paths: list[Path], cwd: Path) -> Path:
-    """Resolve a single common ancestor directory for a list of target paths."""
-    if not paths:
-        return cwd
-    parent_dirs = [p.parent.resolve() for p in paths]
-    if len(parent_dirs) == 1:
-        return parent_dirs[0]
-    try:
-        return Path(os.path.commonpath([str(d) for d in parent_dirs]))
-    except ValueError:
-        return cwd
 
 
 def generate_diff(
@@ -123,14 +109,10 @@ def execute_file_plan(
 ) -> dict[str, Any]:
     """Execute optimistic locking, dry-run caching, or transactional commit for processed files."""
     if is_current_op_cancelled():
-        transaction.cleanup()
         return _create_error_response("Operation cancelled after timeout.")
 
-    transaction.write_backups()
     ok, fail_path = transaction.check_optimistic_locking()
     if not ok:
-        transaction.rollback()
-        transaction.cleanup()
         raw_name = fail_path.name if fail_path else "file"
         return _create_error_response(
             f"Transaction Aborted (Optimistic Locking Conflict): File '{raw_name}' was modified on disk."
@@ -158,7 +140,6 @@ def execute_file_plan(
                 "suggestion": pf.get("suggestion", ""),
             })
         run_id = cache.store(entries=entries, original_contents=original_contents)
-        transaction.cleanup()
 
         if not use_multi and processed_files:
             pf = processed_files[0]
@@ -202,8 +183,13 @@ def execute_file_plan(
         return res
 
     if is_current_op_cancelled():
-        transaction.cleanup()
         return _create_error_response("Operation cancelled after timeout.")
+
+    try:
+        transaction.write_backups()
+    except OSError as e:
+        transaction.cleanup()
+        return _create_error_response(f"Failed to prepare transaction backups: {e}")
 
     commit_err = _commit_or_defer_transaction(transaction, modifications)
     if commit_err:

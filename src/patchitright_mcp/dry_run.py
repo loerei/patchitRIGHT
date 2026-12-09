@@ -5,41 +5,41 @@ from typing import Optional
 
 from .diagnostics import _create_error_response
 from .run_cache import compute_content_hash, get_cache
-from .transaction import FileTransaction
-from .tx_executor import execute_file_plan, resolve_common_workspace_root
+from .transaction import FileTransaction, read_file_snapshot
+from .tx_executor import execute_file_plan
+from .workspace import resolve_transaction_root
 
 
-def _verify_dry_run_hashes(files: list[dict]) -> Optional[dict]:
-    """Verify that all target files are unchanged since the dry-run."""
+def _verify_dry_run_hashes(files: list[dict]) -> tuple[dict[Path, Optional[bytes]], Optional[dict]]:
+    """Verify that all target files are unchanged since the dry-run and return their read snapshots."""
     empty_hash = hashlib.sha256(b"").hexdigest()
+    snapshots: dict[Path, Optional[bytes]] = {}
     for f in files:
         target_path: Path = f["target_path"]
         original_hash: str = f["original_hash"]
         expected_exists: Optional[bool] = f.get("exists")
         is_binary = bool(f.get("is_binary", False))
-        if not target_path.exists():
+        snapshot, read_err = read_file_snapshot(target_path, allow_binary=is_binary)
+        if read_err:
+            return {}, {"error": f"Cannot read '{target_path}' for hash check: {read_err['error']}"}
+        assert snapshot is not None
+        if not snapshot.exists:
             if expected_exists is False or (expected_exists is None and original_hash == empty_hash):
+                snapshots[target_path] = None
                 continue
-            return {"error": f"File '{target_path.name}' does not exist but was expected to exist based on dry-run."}
+            return {}, {"error": f"File '{target_path.name}' does not exist but was expected to exist based on dry-run."}
         if expected_exists is False:
-            return {"error": f"File '{target_path.name}' was created after dry-run (was expected to not exist)."}
-        try:
-            if is_binary:
-                current_data = target_path.read_bytes()
-            else:
-                with open(target_path, "r", encoding="utf-8", newline="", errors="replace") as file_handle:
-                    current_data = file_handle.read()
-        except Exception as e:
-            return {"error": f"Cannot read '{target_path}' for hash check: {e}"}
-        current_hash = compute_content_hash(current_data)
+            return {}, {"error": f"File '{target_path.name}' was created after dry-run (was expected to not exist)."}
+        current_hash = compute_content_hash(snapshot.content)
         if current_hash != original_hash:
-            return {
+            return {}, {
                 "error": (
                     f"File '{target_path.name}' was modified after the dry-run "
                     "(hash mismatch). Re-run with dry_run=true to preview the updated diff."
                 )
             }
-    return None
+        snapshots[target_path] = snapshot.raw_bytes
+    return snapshots, None
 
 
 def apply_last_dry_run(run_id: str) -> dict:
@@ -52,13 +52,12 @@ def apply_last_dry_run(run_id: str) -> dict:
 
     files = entry["files"]
 
-    error_response = _verify_dry_run_hashes(files)
+    snapshots, error_response = _verify_dry_run_hashes(files)
     if error_response:
         return _create_error_response(error_response)
 
     cwd = Path.cwd().resolve()
-    target_paths = [f["target_path"] for f in files]
-    workspace_root = resolve_common_workspace_root(target_paths, cwd)
+    workspace_root = resolve_transaction_root(cwd)
 
     transaction = FileTransaction(workspace_root)
     modifications: dict[Path, Optional[str | bytes]] = {}
@@ -68,7 +67,7 @@ def apply_last_dry_run(run_id: str) -> dict:
         target_path: Path = f["target_path"]
         action = f.get("action", "write")
         patched_content = f.get("patched_content")
-        transaction.register_file(target_path)
+        transaction.register_file(target_path, original_bytes=snapshots[target_path])
         modifications[target_path] = None if action == "delete" else patched_content
         processed_files.append({
             "target_file": f.get("target_file") or str(target_path),

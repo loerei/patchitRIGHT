@@ -8,7 +8,9 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional, Union
+from .fs_atomic import atomic_write_text
 from .transaction import FileTransaction
+from .workspace import resolve_transaction_root
 
 logger = logging.getLogger(__name__)
 _SHUTDOWN_EVENT = threading.Event()
@@ -89,16 +91,15 @@ def _write_file_with_delay(path: Path, content: str, delay: Optional[float] = No
         if actual_delay > 0 and _SHUTDOWN_EVENT.wait(actual_delay):
             return
         try:
-            with open(path, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
+            atomic_write_text(path, content, encoding="utf-8", newline="")
             trigger_jcodemunch_sync(path)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[PATCHITRIGHT] Warning: Delayed file write failed for {path}: {e}", file=sys.stderr)
 
     try:
         threading.Thread(target=worker, daemon=True).start()
     except Exception as e:
-        print(f"[PATCHITRIGHT] Warning: Failed to spawn jcodemunch sync thread: {e}", file=sys.stderr)
+        print(f"[PATCHITRIGHT] Warning: Failed to spawn delayed file write thread: {e}", file=sys.stderr)
 
 
 def _write_patched_file(target_path: Path, content: str) -> None:
@@ -111,8 +112,7 @@ def _write_patched_file(target_path: Path, content: str) -> None:
     if is_self_mod:
         _write_file_with_delay(target_path, content)
     else:
-        with open(target_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+        atomic_write_text(target_path, content, encoding="utf-8", newline="")
         trigger_jcodemunch_sync(target_path)
 
 
@@ -126,6 +126,7 @@ def _commit_transaction_with_delay(
 
     def worker():
         if actual_delay > 0 and _SHUTDOWN_EVENT.wait(actual_delay):
+            transaction.cleanup()
             return
         try:
             transaction.commit(modifications)
@@ -133,13 +134,24 @@ def _commit_transaction_with_delay(
             for target_path, content in modifications.items():
                 if content is not None and target_path.exists():
                     trigger_jcodemunch_sync(target_path)
-        except Exception:
-            pass
+        except Exception as e:
+            rollback_ok = getattr(transaction, "last_rollback_succeeded", False)
+            print(
+                f"[PATCHITRIGHT] Warning: Deferred transaction commit failed "
+                f"(rollback_succeeded={rollback_ok}): {e}",
+                file=sys.stderr,
+            )
+            if rollback_ok:
+                transaction.cleanup()
 
     try:
         threading.Thread(target=worker, daemon=True).start()
-    except Exception:
-        pass
+    except Exception as e:
+        print(
+            f"[PATCHITRIGHT] Warning: Failed to start deferred transaction commit thread: {e}",
+            file=sys.stderr,
+        )
+        transaction.cleanup()
 
 
 def _commit_or_defer_transaction(
@@ -164,6 +176,8 @@ def _commit_or_defer_transaction(
                 if content is not None and p.exists():
                     trigger_jcodemunch_sync(p)
         except Exception as e:
+            if getattr(transaction, "last_rollback_succeeded", False):
+                transaction.cleanup()
             return {"error": f"Failed to commit transaction: {e}"}
     return None
 
@@ -171,7 +185,7 @@ def _commit_or_defer_transaction(
 def run_startup_recovery(workspace_root: Optional[Path] = None, workspace_path: Optional[Path] = None) -> None:
     """Run transaction recovery logic upon startup."""
     try:
-        ws = workspace_root or workspace_path or Path.cwd().resolve()
+        ws = workspace_root or workspace_path or resolve_transaction_root()
     except OSError:
         return
     FileTransaction.run_startup_recovery(ws)

@@ -58,13 +58,6 @@ class TestBatchTransactions:
         assert file_b.read_text() == "hello b\n"
 
 
-    def test_batch_patch_optimistic_locking(self, tmp_path, monkeypatch):
-        """batch_patch_files must abort and rollback if an external modification occurs mid-transaction."""
-        monkeypatch.chdir(tmp_path)
-        file_a = tmp_path / "a.py"
-        file_a.write_text("hello a\n")
-
-
     def test_batch_patch_auto_recovery(self, tmp_path, monkeypatch):
         """run_startup_recovery must restore target files from .bak if target is unchanged since backup."""
         monkeypatch.chdir(tmp_path)
@@ -90,37 +83,29 @@ class TestBatchTransactions:
 
 
     def test_batch_patch_optimistic_locking_conflict(self, tmp_path, monkeypatch):
-        """batch_patch_files must abort if the file hash changes before commit."""
+        """batch_patch_files aborts on real mid-validation disk edit and preserves the concurrent edit."""
+        from patchitright_mcp.validators import ValidationService
+
         monkeypatch.chdir(tmp_path)
         file_a = tmp_path / "a.py"
-        file_a.write_text("hello a\n")
+        file_a.write_text("x = 'v1'\n")
 
         patches = [
-            {"target_file": "a.py", "patch_content": "@@ -1,1 +1,1 @@\n-hello a\n+world a\n"}
+            {"target_file": "a.py", "search_content": "x = 'v1'", "replace_content": "x = 'patched'"}
         ]
 
-        # Let's mock target_path.read_bytes during step 4 (the locking check)
-        # by patching the read_bytes method of Path.
-        # We want the first read_bytes (read_text) to succeed normally, but subsequent read_bytes
-        # (during hash checking) to return modified bytes to simulate a concurrent write.
-        original_read_bytes = Path.read_bytes
-        call_count = 0
+        real_validate = ValidationService.validate_file
 
-        def mock_read_bytes(self):
-            nonlocal call_count
-            # Only trigger drift for a.py
-            if self.name == "a.py":
-                call_count += 1
-                if call_count > 1: # After first read, simulate modification
-                    return b"different content\n"
-            return original_read_bytes(self)
+        def _mutating_validate(self, filename, content, original_content=None):
+            file_a.write_text("x = 'v2'\n")
+            return real_validate(self, filename, content, original_content)
 
-        monkeypatch.setattr(Path, "read_bytes", mock_read_bytes)
+        monkeypatch.setattr(ValidationService, "validate_file", _mutating_validate)
 
         res = batch_patch_files(patches=patches, dry_run=False)
         assert "error" in res
         assert "Optimistic Locking Conflict" in res["error"]
-        assert file_a.read_text() == "hello a\n" # Rolled back / Unmodified
+        assert file_a.read_text() == "x = 'v2'\n"
 
 
     def test_batch_patch_auto_recovery_skipped_if_newer(self, tmp_path, monkeypatch):
@@ -571,4 +556,295 @@ class TestApplyLastDryRun:
         assert not obsolete_file.exists()
         assert (tmp_path / "fresh.py").read_text() == "NEW = 1\n"
         assert keep_file.read_text() == "x = 2\n"
+
+
+class TestNestedCanonicalBackupRecovery:
+
+    def test_interrupted_commit_nested_recovery_all_entrypoints(self, tmp_path, monkeypatch):
+        """Interrupted commits via patch_file, write_file, and apply_last_dry_run anchor backups to workspace root."""
+        from patchitright_mcp.patch_file import write_file
+        from patchitright_mcp.transaction import FileTransaction
+
+        monkeypatch.chdir(tmp_path)
+        comp_dir = tmp_path / "src" / "components"
+        comp_dir.mkdir(parents=True)
+        btn = comp_dir / "Button.tsx"
+        card = comp_dir / "Card.tsx"
+        btn.write_text("export const Button = () => 1;\n")
+        card.write_text("export const Card = () => 1;\n")
+
+        def _raise_oserror(self, modifications):
+            # Simulate partial corruption before crash
+            for p in modifications:
+                p.write_text("// corrupted mid-commit\n")
+            raise OSError("Simulated crash during commit")
+
+        # 1. patch_file on single nested file
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = patch_file(
+                target_file="src/components/Button.tsx",
+                search_content="() => 1",
+                replace_content="() => 2",
+            )
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+
+        # 2. patch_file batch on multiple files in the same nested subdirectory
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = patch_file(
+                files=[
+                    {
+                        "target_file": "src/components/Button.tsx",
+                        "search_content": "() => 1",
+                        "replace_content": "() => 2",
+                    },
+                    {
+                        "target_file": "src/components/Card.tsx",
+                        "search_content": "() => 1",
+                        "replace_content": "() => 2",
+                    },
+                ]
+            )
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Card.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert card.read_text() == "export const Card = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+
+        # 3. write_file on nested path
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = write_file(
+                target_file="src/components/Button.tsx",
+                content="export const Button = () => 3;\n",
+                overwrite=True,
+            )
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+
+        # 4. apply_last_dry_run on nested path
+        dry_res = patch_file(
+            target_file="src/components/Button.tsx",
+            search_content="() => 1",
+            replace_content="() => 4",
+            dry_run=True,
+        )
+        assert dry_res["success"] is True
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = apply_last_dry_run(dry_res["run_id"])
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+
+
+class TestSnapshotOptimisticLocking:
+
+    def test_write_file_concurrent_creation_and_overwrite_conflicts(self, tmp_path, monkeypatch):
+        """write_file aborts on mid-validation concurrent creation/overwrite and preserves external edits."""
+        from patchitright_mcp.patch_file import write_file
+        from patchitright_mcp.validators import ValidationService
+
+        monkeypatch.chdir(tmp_path)
+        real_validate = ValidationService.validate_file
+
+        # 1. Concurrent creation of previously missing file
+        new_file = tmp_path / "new.py"
+
+        def _create_mid_validate(self, filename, content, original_content=None):
+            new_file.write_text("# concurrently created\n")
+            return real_validate(self, filename, content, original_content)
+
+        with monkeypatch.context() as m:
+            m.setattr(ValidationService, "validate_file", _create_mid_validate)
+            res = write_file(target_file="new.py", code_content="x = 1\n")
+
+        assert "error" in res
+        assert "Optimistic Locking Conflict" in res["error"]
+        assert new_file.read_text() == "# concurrently created\n"
+
+        # 2. Concurrent overwrite of existing file
+        existing_file = tmp_path / "existing.py"
+        existing_file.write_text("a = 1\n")
+
+        def _edit_mid_validate(self, filename, content, original_content=None):
+            existing_file.write_text("a = 999\n")
+            return real_validate(self, filename, content, original_content)
+
+        with monkeypatch.context() as m:
+            m.setattr(ValidationService, "validate_file", _edit_mid_validate)
+            res = write_file(target_file="existing.py", code_content="a = 2\n", allow_overwrite=True)
+
+        assert "error" in res
+        assert "Optimistic Locking Conflict" in res["error"]
+        assert existing_file.read_text() == "a = 999\n"
+
+    def test_source_file_concurrent_edit_conflicts(self, tmp_path, monkeypatch):
+        """Concurrent edits to source_file after slicing abort cut_source and delete_source without overwriting."""
+        from patchitright_mcp.patch_file import write_file
+        from patchitright_mcp.validators import ValidationService
+
+        monkeypatch.chdir(tmp_path)
+        real_validate = ValidationService.validate_file
+
+        # 1. cut_source=True
+        src = tmp_path / "src_cut.py"
+        src.write_text("def keep():\n    return 1\n\ndef move_me():\n    return 2\n")
+        target = tmp_path / "dest_cut.py"
+
+        def _mutate_src_cut(self, filename, content, original_content=None):
+            if Path(filename).name == "dest_cut.py":
+                src.write_text("# external edit to src_cut\n")
+            return real_validate(self, filename, content, original_content)
+
+        with monkeypatch.context() as m:
+            m.setattr(ValidationService, "validate_file", _mutate_src_cut)
+            res = write_file(
+                target_file="dest_cut.py",
+                source_file="src_cut.py",
+                source_start_line=4,
+                source_end_line=5,
+                cut_source=True,
+            )
+
+        assert "error" in res
+        assert "Optimistic Locking Conflict" in res["error"]
+        assert src.read_text() == "# external edit to src_cut\n"
+        assert not target.exists()
+
+        # 2. delete_source=True
+        src_del = tmp_path / "src_del.py"
+        src_del.write_text("x = 1\n")
+        dest_del = tmp_path / "dest_del.py"
+
+        def _mutate_src_del(self, filename, content, original_content=None):
+            src_del.write_text("x = 42\n")
+            return real_validate(self, filename, content, original_content)
+
+        with monkeypatch.context() as m:
+            m.setattr(ValidationService, "validate_file", _mutate_src_del)
+            res = write_file(
+                target_file="dest_del.py",
+                source_file="src_del.py",
+                delete_source=True,
+            )
+
+        assert "error" in res
+        assert "Optimistic Locking Conflict" in res["error"]
+        assert src_del.read_text() == "x = 42\n"
+        assert not dest_del.exists()
+
+    def test_apply_last_dry_run_toctou_between_hash_check_and_register_file(self, tmp_path, monkeypatch):
+        """Concurrent disk edit after _verify_dry_run_hashes and before register_file aborts apply_last_dry_run."""
+        from patchitright_mcp.transaction import FileTransaction
+
+        monkeypatch.chdir(tmp_path)
+        f = tmp_path / "app.py"
+        f.write_text("v = 'v1'\n")
+
+        dry_res = patch_file(
+            target_file="app.py",
+            search_content="v = 'v1'",
+            replace_content="v = 'patched'",
+            dry_run=True,
+        )
+        assert dry_res["success"] is True
+
+        real_register = FileTransaction.register_file
+
+        def _mutate_before_register(self, target_path, *args, **kwargs):
+            f.write_text("v = 'v2'\n")
+            return real_register(self, target_path, *args, **kwargs)
+
+        monkeypatch.setattr(FileTransaction, "register_file", _mutate_before_register)
+
+        res = apply_last_dry_run(dry_res["run_id"])
+        assert "error" in res
+        assert "Optimistic Locking Conflict" in res["error"]
+        assert f.read_text() == "v = 'v2'\n"
+
+    def test_execute_file_plan_write_backups_and_cleanup_invariants(self, tmp_path, monkeypatch):
+        """execute_file_plan skips write_backups & cleanup on pre-commit paths and cleans up on write_backups OSError."""
+        from patchitright_mcp.transaction import FileTransaction
+        from patchitright_mcp.tx_executor import execute_file_plan
+
+        monkeypatch.chdir(tmp_path)
+        sentinel = tmp_path / ".patchitRIGHT" / "deferred_sentinel"
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text("owned by deferred commit")
+
+        target = tmp_path / "a.py"
+        target.write_bytes(b"x = 1\n")
+
+        def _make_tx(original_bytes: bytes):
+            tx = FileTransaction(tmp_path)
+            tx.register_file(target, original_bytes=original_bytes)
+            pf = {
+                "target_file": "a.py",
+                "target_path": target,
+                "patched_content": "x = 2\n",
+                "file_content": "x = 1\n",
+                "file_exists": True,
+                "action": "patch",
+                "is_binary": False,
+                "occurrences": 1,
+                "warnings": [],
+                "suggestion": "",
+                "engine": None,
+            }
+            return tx, [pf], {str(target): "x = 1\n"}, {target: "x = 2\n"}
+
+        # 1. dry_run=True -> write_backups NOT called, sentinel preserved
+        tx, pfs, origs, mods = _make_tx(b"x = 1\n")
+        with patch.object(FileTransaction, "write_backups", side_effect=AssertionError("must not call")) as mock_wb:
+            res = execute_file_plan(pfs, tx, origs, mods, dry_run=True)
+            assert res["success"] is True
+            mock_wb.assert_not_called()
+        assert sentinel.exists()
+
+        # 2. Optimistic locking conflict -> write_backups NOT called, sentinel preserved
+        tx, pfs, origs, mods = _make_tx(b"stale\n")
+        with patch.object(FileTransaction, "write_backups", side_effect=AssertionError("must not call")) as mock_wb:
+            res = execute_file_plan(pfs, tx, origs, mods, dry_run=False)
+            assert "Optimistic Locking Conflict" in res["error"]
+            mock_wb.assert_not_called()
+        assert sentinel.exists()
+
+        # 3. Cancelled before write_backups -> write_backups NOT called, sentinel preserved
+        tx, pfs, origs, mods = _make_tx(b"x = 1\n")
+        with (
+            patch("patchitright_mcp.tx_executor.is_current_op_cancelled", return_value=True),
+            patch.object(FileTransaction, "write_backups", side_effect=AssertionError("must not call")) as mock_wb,
+        ):
+            res = execute_file_plan(pfs, tx, origs, mods, dry_run=False)
+            assert "cancelled" in res["error"].lower()
+            mock_wb.assert_not_called()
+        assert sentinel.exists()
+
+        # 4. write_backups raises OSError -> error returned and cleanup() called
+        tx, pfs, origs, mods = _make_tx(b"x = 1\n")
+        with patch.object(FileTransaction, "write_backups", side_effect=OSError("ENOSPC")):
+            res = execute_file_plan(pfs, tx, origs, mods, dry_run=False)
+            assert "Failed to prepare transaction backups" in res["error"]
+        assert not sentinel.exists()
 
