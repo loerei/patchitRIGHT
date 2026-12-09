@@ -572,3 +572,103 @@ class TestApplyLastDryRun:
         assert (tmp_path / "fresh.py").read_text() == "NEW = 1\n"
         assert keep_file.read_text() == "x = 2\n"
 
+
+class TestNestedCanonicalBackupRecovery:
+
+    def test_interrupted_commit_nested_recovery_all_entrypoints(self, tmp_path, monkeypatch):
+        """Interrupted commits via patch_file, write_file, and apply_last_dry_run anchor backups to workspace root."""
+        from patchitright_mcp.patch_file import write_file
+        from patchitright_mcp.transaction import FileTransaction
+
+        monkeypatch.chdir(tmp_path)
+        comp_dir = tmp_path / "src" / "components"
+        comp_dir.mkdir(parents=True)
+        btn = comp_dir / "Button.tsx"
+        card = comp_dir / "Card.tsx"
+        btn.write_text("export const Button = () => 1;\n")
+        card.write_text("export const Card = () => 1;\n")
+
+        def _raise_oserror(self, modifications):
+            # Simulate partial corruption before crash
+            for p in modifications:
+                p.write_text("// corrupted mid-commit\n")
+            raise OSError("Simulated crash during commit")
+
+        # 1. patch_file on single nested file
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = patch_file(
+                target_file="src/components/Button.tsx",
+                search_content="() => 1",
+                replace_content="() => 2",
+            )
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+
+        # 2. patch_file batch on multiple files in the same nested subdirectory
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = patch_file(
+                files=[
+                    {
+                        "target_file": "src/components/Button.tsx",
+                        "search_content": "() => 1",
+                        "replace_content": "() => 2",
+                    },
+                    {
+                        "target_file": "src/components/Card.tsx",
+                        "search_content": "() => 1",
+                        "replace_content": "() => 2",
+                    },
+                ]
+            )
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Card.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert card.read_text() == "export const Card = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+
+        # 3. write_file on nested path
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = write_file(
+                target_file="src/components/Button.tsx",
+                content="export const Button = () => 3;\n",
+                overwrite=True,
+            )
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+
+        # 4. apply_last_dry_run on nested path
+        dry_res = patch_file(
+            target_file="src/components/Button.tsx",
+            search_content="() => 1",
+            replace_content="() => 4",
+            dry_run=True,
+        )
+        assert dry_res["success"] is True
+        with monkeypatch.context() as m:
+            m.setattr(FileTransaction, "commit", _raise_oserror)
+            res = apply_last_dry_run(dry_res["run_id"])
+            assert "error" in res
+
+        assert (tmp_path / ".patchitRIGHT" / "backups" / "relative" / "src" / "components" / "Button.tsx").exists()
+        assert not (comp_dir / ".patchitRIGHT").exists()
+        run_startup_recovery()
+        assert btn.read_text() == "export const Button = () => 1;\n"
+        assert not (tmp_path / ".patchitRIGHT").exists()
+

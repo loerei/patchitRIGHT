@@ -1,12 +1,15 @@
 """Unit tests for transaction rollback, crash recovery, and self-modification safety."""
 
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
 import pytest
 
 from patchitright_mcp.transaction import FileTransaction
+from patchitright_mcp.workspace import resolve_transaction_root
 from patchitright_mcp.self_mod_safety import (
     get_commit_delay,
     set_shutdown_event,
@@ -173,6 +176,7 @@ def test_restore_single_backup_security_guards(tmp_path):
     # 1. Target with traversal .. is rejected
     traversal_target = Path(str(allowed / ".." / "evil.txt"))
     FileTransaction._restore_single_backup(bak, traversal_target, allowed)
+    assert not (tmp_path / "evil.txt").exists()
 
     # 2. Bak outside allowed_root is rejected
     outside_bak = outside / "leak.bak"
@@ -187,7 +191,7 @@ def test_restore_single_backup_security_guards(tmp_path):
 
 
 def test_run_startup_recovery_relative_and_absolute(tmp_path):
-    """run_startup_recovery cleans dirty relative and absolute backups and missing markers."""
+    """run_startup_recovery restores relative and tmp_path-isolated absolute backups without double-walk."""
     ws = tmp_path / "ws_rec"
     ws.mkdir()
 
@@ -196,35 +200,219 @@ def test_run_startup_recovery_relative_and_absolute(tmp_path):
     rel_bak_dir.mkdir(parents=True)
     bak_file = rel_bak_dir / "mod.ts"
     bak_file.write_text("recovered mod")
+    target_mod = ws / "pkg" / "mod.ts"
+    target_mod.parent.mkdir(parents=True, exist_ok=True)
+    target_mod.write_text("corrupted mod")
 
     # Missing marker for file that shouldn't exist
     missing_marker = rel_bak_dir / ("deleted.ts" + FileTransaction.MISSING_MARKER_SUFFIX)
     missing_marker.write_bytes(b"")
-
     target_deleted = ws / "pkg" / "deleted.ts"
-    target_deleted.parent.mkdir(parents=True, exist_ok=True)
     target_deleted.write_text("should be deleted")
 
-    # Set timestamps so bak_file is newer or equal
+    # Stray .patchitright.tmp staging file inside backups/relative/
+    stray_rel_tmp = rel_bak_dir / "ghost.ts.patchitright.tmp"
+    stray_rel_tmp.write_text("partial staging bytes")
+
     now = time.time()
     os.utime(bak_file, (now, now))
+    os.utime(target_mod, (now, now))
+    os.utime(missing_marker, (now, now))
+    os.utime(target_deleted, (now, now))
 
-    # 2. Absolute backup recovery
-    abs_bak_dir = ws / FileTransaction.BACKUP_DIR / "backups" / "absolute"
-    drive_dir = abs_bak_dir / "C" / "test_abs"
-    drive_dir.mkdir(parents=True)
-    abs_bak_file = drive_dir / "abs_mod.ts"
+    # 2. Absolute backup recovery isolated strictly inside tmp_path
+    ext_dir = tmp_path / "external_abs"
+    ext_dir.mkdir()
+    ext_mod = ext_dir / "abs_mod.ts"
+    ext_mod.write_text("corrupted abs mod")
+    ext_del = ext_dir / "abs_del.ts"
+    ext_del.write_text("should be deleted abs")
+
+    tx_helper = FileTransaction(ws)
+    abs_bak_file = tx_helper._get_backup_path(ext_mod)
+    abs_bak_file.parent.mkdir(parents=True, exist_ok=True)
     abs_bak_file.write_text("recovered abs mod")
     os.utime(abs_bak_file, (now, now))
+    os.utime(ext_mod, (now, now))
 
-    abs_missing = drive_dir / ("abs_del.ts" + FileTransaction.MISSING_MARKER_SUFFIX)
+    abs_missing = Path(str(tx_helper._get_backup_path(ext_del)) + FileTransaction.MISSING_MARKER_SUFFIX)
     abs_missing.write_bytes(b"")
+    os.utime(abs_missing, (now, now))
+    os.utime(ext_del, (now, now))
 
-    with patch.object(FileTransaction, "_restore_single_backup") as mock_restore:
-        FileTransaction.run_startup_recovery(ws)
-        assert mock_restore.called
+    stray_abs_tmp = abs_bak_file.parent / "ghost_abs.ts.patchitright.tmp"
+    stray_abs_tmp.write_text("partial abs staging")
+
+    FileTransaction.run_startup_recovery(ws)
 
     assert not (ws / FileTransaction.BACKUP_DIR).exists()
+    assert target_mod.read_text() == "recovered mod"
+    assert not target_deleted.exists()
+    assert ext_mod.read_text() == "recovered abs mod"
+    assert not ext_del.exists()
+    assert not (ws / "relative").exists()
+    assert not (ws / "absolute").exists()
+    assert not (ws / "pkg" / "ghost.ts.patchitright.tmp").exists()
+    assert not (ext_dir / "ghost_abs.ts.patchitright.tmp").exists()
+
+
+def test_run_startup_recovery_preserves_legitimate_relative_and_absolute_user_dirs(tmp_path):
+    """Legitimate user files under <ws>/relative/ and <ws>/src/absolute/ are restored intact."""
+    ws = tmp_path / "ws_legit"
+    ws.mkdir()
+
+    rel_user = ws / "relative" / "user.ts"
+    rel_user.parent.mkdir(parents=True, exist_ok=True)
+    rel_user.write_text("corrupted user")
+
+    abs_user = ws / "src" / "absolute" / "mod.ts"
+    abs_user.parent.mkdir(parents=True, exist_ok=True)
+    abs_user.write_text("corrupted abs")
+
+    bak_rel_user = ws / FileTransaction.BACKUP_DIR / "backups" / "relative" / "relative" / "user.ts"
+    bak_rel_user.parent.mkdir(parents=True, exist_ok=True)
+    bak_rel_user.write_text("original user")
+
+    bak_abs_user = ws / FileTransaction.BACKUP_DIR / "backups" / "relative" / "src" / "absolute" / "mod.ts"
+    bak_abs_user.parent.mkdir(parents=True, exist_ok=True)
+    bak_abs_user.write_text("original abs")
+
+    now = time.time()
+    for p in (rel_user, abs_user, bak_rel_user, bak_abs_user):
+        os.utime(p, (now, now))
+
+    FileTransaction.run_startup_recovery(ws)
+
+    assert not (ws / FileTransaction.BACKUP_DIR).exists()
+    assert rel_user.read_text() == "original user"
+    assert abs_user.read_text() == "original abs"
+
+
+def test_resolve_transaction_root_upward_containment(tmp_path, monkeypatch):
+    """resolve_transaction_root anchors to child_ws even when parent has .git/.gitignore."""
+    from patchitright_mcp.patch_file import patch_file
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".gitignore").write_text("*.pyc\n")
+    child_ws = tmp_path / "child_ws"
+    (child_ws / "src").mkdir(parents=True)
+    target = child_ws / "src" / "a.ts"
+    target.write_text("export const x = 1;\n")
+
+    assert resolve_transaction_root(child_ws) == child_ws.resolve()
+
+    monkeypatch.chdir(child_ws)
+
+    def _boom(self, modifications):
+        raise OSError("Simulated mid-commit crash")
+
+    monkeypatch.setattr(FileTransaction, "commit", _boom)
+    res = patch_file(target_file="src/a.ts", search_content="x = 1", replace_content="x = 2")
+    assert "error" in res
+    assert (child_ws / ".patchitRIGHT" / "backups" / "relative" / "src" / "a.ts").exists()
+    assert not (tmp_path / ".patchitRIGHT").exists()
+    assert not (child_ws / "src" / ".patchitRIGHT").exists()
+
+
+def test_startup_recovery_rejects_symlink_escape(tmp_path):
+    """Symlinked workspace dir pointing outside workspace_root cannot be overwritten or unlinked."""
+    ws = tmp_path / "ws_sym"
+    ws.mkdir()
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    outside_keep = outside / "secret.txt"
+    outside_keep.write_text("do not overwrite")
+    outside_del = outside / "do_not_delete.txt"
+    outside_del.write_text("do not delete")
+
+    link_dir = ws / "escape_link"
+    try:
+        link_dir.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on Windows")
+
+    rel_bak_dir = ws / FileTransaction.BACKUP_DIR / "backups" / "relative" / "escape_link"
+    rel_bak_dir.mkdir(parents=True)
+    bak_keep = rel_bak_dir / "secret.txt"
+    bak_keep.write_text("overwritten by backup")
+    bak_missing = rel_bak_dir / ("do_not_delete.txt" + FileTransaction.MISSING_MARKER_SUFFIX)
+    bak_missing.write_bytes(b"")
+
+    now = time.time()
+    for p in (outside_keep, outside_del, bak_keep, bak_missing):
+        os.utime(p, (now, now))
+
+    FileTransaction.run_startup_recovery(ws)
+
+    assert outside_keep.read_text() == "do not overwrite"
+    assert outside_del.exists()
+    assert outside_del.read_text() == "do not delete"
+
+
+def test_startup_recovery_stale_missing_marker_protection(tmp_path):
+    """Stale .missing markers skip unlinking files recreated after the crash (mtime > marker + 2)."""
+    ws = tmp_path / "ws_stale"
+    ws.mkdir()
+    rel_bak_dir = ws / FileTransaction.BACKUP_DIR / "backups" / "relative"
+    rel_bak_dir.mkdir(parents=True)
+
+    now = time.time()
+    # 1. File recreated after crash -> must NOT be unlinked
+    recreated = ws / "recreated.txt"
+    recreated.write_text("user recreated after crash")
+    stale_marker = rel_bak_dir / ("recreated.txt" + FileTransaction.MISSING_MARKER_SUFFIX)
+    stale_marker.write_bytes(b"")
+    os.utime(stale_marker, (now - 100, now - 100))
+    os.utime(recreated, (now, now))
+
+    # 2. File created during crash -> MUST be unlinked
+    crashed = ws / "crashed.txt"
+    crashed.write_text("created during crash")
+    fresh_marker = rel_bak_dir / ("crashed.txt" + FileTransaction.MISSING_MARKER_SUFFIX)
+    fresh_marker.write_bytes(b"")
+    os.utime(fresh_marker, (now, now))
+    os.utime(crashed, (now, now))
+
+    FileTransaction.run_startup_recovery(ws)
+
+    assert recreated.exists()
+    assert recreated.read_text() == "user recreated after crash"
+    assert not crashed.exists()
+    assert not (ws / FileTransaction.BACKUP_DIR).exists()
+
+
+def test_startup_recovery_emits_warning_to_stderr_on_io_error(tmp_path, capsys):
+    """Recovery I/O errors emit [PATCHITRIGHT] Warning to stderr and leave stdout empty."""
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    bak = allowed / "file.txt"
+    bak.write_text("orig")
+    target = tmp_path / "target.txt"
+    target.write_text("dirty")
+
+    with patch.object(Path, "read_bytes", side_effect=PermissionError("access denied")):
+        FileTransaction._restore_single_backup(bak, target, allowed)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[PATCHITRIGHT] Warning: Startup recovery failed for 'target.txt'" in captured.err
+
+
+def test_cold_start_subprocess_imports_are_acyclic(tmp_path):
+    """Cold-start imports of transaction modules succeed in any order without circular ImportError."""
+    for mod in ("self_mod_safety", "tx_executor", "patch_file", "dry_run"):
+        proc = subprocess.run(
+            [sys.executable, "-c", f"import patchitright_mcp.{mod}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Import of {mod} failed: {proc.stderr}"
+
+    nested = tmp_path / "a" / "b"
+    nested.mkdir(parents=True)
+    assert resolve_transaction_root(tmp_path) == tmp_path.resolve()
+    assert resolve_transaction_root(nested) == nested.resolve()
 
 
 def test_self_mod_safety_helpers(monkeypatch):
