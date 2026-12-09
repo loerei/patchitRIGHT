@@ -71,6 +71,7 @@ class FileTransaction:
         self.workspace_root = workspace_root.resolve()
         self.backup_root = self.workspace_root / self.BACKUP_DIR / "backups"
         self._backups = []  # List of tuples: (target_path, original_bytes, original_hash, backup_path)
+        self.last_rollback_succeeded: bool = False
 
     def register_file(
         self,
@@ -161,7 +162,8 @@ class FileTransaction:
 
     def commit(self, modifications: dict[Path, Optional[Union[str, bytes]]]) -> None:
         """Writes or deletes the target files. Throws if an operation fails."""
-        written = []
+        self.last_rollback_succeeded = False
+        written: list[Path] = []
         try:
             for target_path, content in modifications.items():
                 if content is None:
@@ -170,15 +172,17 @@ class FileTransaction:
                     atomic_write_bytes(target_path, content)
                 else:
                     atomic_write_text(target_path, content, encoding="utf-8", newline="")
-                written.append(target_path)
+                written.append(target_path.resolve())
         except Exception as e:
             # Rollback written ones and propagate error
-            self.rollback(written)
+            self.last_rollback_succeeded = self.rollback(written)
             raise e
 
-    def rollback(self, targets_to_restore: Optional[list[Path]] = None) -> None:
+    def rollback(self, targets_to_restore: Optional[list[Path]] = None) -> bool:
         """Rolls back the modified target files using memory state or backup files."""
-        targets = set(targets_to_restore) if targets_to_restore is not None else None
+        self.last_rollback_succeeded = False
+        targets = {p.resolve() for p in targets_to_restore} if targets_to_restore is not None else None
+        all_ok = True
 
         for target_path, original_bytes, _, backup_path in self._backups:
             if targets is not None and target_path not in targets:
@@ -186,16 +190,27 @@ class FileTransaction:
             if original_bytes is None:
                 try:
                     target_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                except Exception as e:
+                    all_ok = False
+                    print(
+                        f"[PATCHITRIGHT] Warning: Rollback failed for '{target_path.name}': {e}",
+                        file=sys.stderr,
+                    )
             else:
                 try:
                     atomic_write_bytes(target_path, original_bytes)
-                except Exception:
+                except Exception as e:
                     # Fallback to backup files if memory write fails
-                    self._restore_from_backup_file(backup_path, target_path)
+                    if not self._restore_from_backup_file(backup_path, target_path):
+                        all_ok = False
+                        print(
+                            f"[PATCHITRIGHT] Warning: Rollback failed for '{target_path.name}': {e}",
+                            file=sys.stderr,
+                        )
+        self.last_rollback_succeeded = all_ok
+        return all_ok
 
-    def _restore_from_backup_file(self, backup_path: Path, target_path: Path) -> None:
+    def _restore_from_backup_file(self, backup_path: Path, target_path: Path) -> bool:
         """Helper to restore a backup file under safety check."""
         try:
             # Security guard: prevent path traversal outside backup_root
@@ -206,8 +221,14 @@ class FileTransaction:
                 # Double check to prevent traversal
                 if ".." not in str(target_path_norm) and target_path_norm.is_absolute():
                     atomic_write_bytes(target_path_norm, backup_path_norm.read_bytes())  # NOSONAR
-        except Exception:
-            pass
+                    return True
+            return False
+        except Exception as e:
+            print(
+                f"[PATCHITRIGHT] Warning: Rollback failed for '{target_path.name}': {e}",
+                file=sys.stderr,
+            )
+            return False
 
     def cleanup(self) -> None:
         """Deletes the hidden backup directory structure completely."""
