@@ -123,8 +123,18 @@ def test_commit_failure_triggers_rollback(tmp_path):
     tx.register_file(f2)
     tx.write_backups()
 
-    with patch("builtins.open", side_effect=[open(f1, "w", encoding="utf-8"), OSError("Disk Full")]):
-        with pytest.raises(OSError):
+    from patchitright_mcp.fs_atomic import atomic_write_text as real_atomic_write_text
+
+    calls = {"n": 0}
+
+    def _fail_on_second(path, content, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("Disk Full")
+        return real_atomic_write_text(path, content, *args, **kwargs)
+
+    with patch("patchitright_mcp.transaction.atomic_write_text", side_effect=_fail_on_second):
+        with pytest.raises(OSError, match="Disk Full"):
             tx.commit({f1: "new1", f2: "new2"})
 
     # Check that f1 was rolled back to orig1
@@ -570,3 +580,97 @@ def test_run_startup_recovery_wrapper(tmp_path):
     ws.mkdir()
     run_startup_recovery(workspace_root=ws)
     run_startup_recovery(workspace_path=ws)
+
+
+def test_all_transaction_and_self_mod_writers_route_through_fs_atomic(tmp_path):
+    """Every FileTransaction and self_mod_safety file writer routes through fs_atomic with zero orphan tmps."""
+    from patchitright_mcp.fs_atomic import (
+        atomic_write_bytes as real_write_bytes,
+        atomic_write_text as real_write_text,
+    )
+    from patchitright_mcp.self_mod_safety import _SHUTDOWN_EVENT
+
+    _SHUTDOWN_EVENT.clear()
+    ws = tmp_path / "ws_atomic_route"
+    ws.mkdir()
+
+    recorded_bytes: list[Path] = []
+    recorded_text: list[Path] = []
+
+    def _wrap_bytes(path, data, *args, **kwargs):
+        recorded_bytes.append(Path(path).resolve())
+        return real_write_bytes(path, data, *args, **kwargs)
+
+    def _wrap_text(path, content, *args, **kwargs):
+        recorded_text.append(Path(path).resolve())
+        return real_write_text(path, content, *args, **kwargs)
+
+    f_text = ws / "doc.txt"
+    f_bin = ws / "data.bin"
+    f_text.write_text("orig text")
+    f_bin.write_bytes(b"\x00\x01")
+    f_delayed = ws / "delayed.txt"
+    f_patched = ws / "patched.txt"
+
+    with (
+        patch("patchitright_mcp.transaction.atomic_write_bytes", side_effect=_wrap_bytes),
+        patch("patchitright_mcp.transaction.atomic_write_text", side_effect=_wrap_text),
+        patch("patchitright_mcp.self_mod_safety.atomic_write_text", side_effect=_wrap_text),
+    ):
+        tx = FileTransaction(ws)
+        tx.register_file(f_text)
+        tx.register_file(f_bin)
+
+        # 1. write_backups()
+        tx.write_backups()
+        assert tx._get_backup_path(f_text).resolve() in recorded_bytes
+        assert tx._get_backup_path(f_bin).resolve() in recorded_bytes
+
+        # 2. commit()
+        tx.commit({f_text: "new text", f_bin: b"\x02\x03"})
+        assert f_text.resolve() in recorded_text
+        assert f_bin.resolve() in recorded_bytes
+        assert f_text.read_text() == "new text"
+        assert f_bin.read_bytes() == b"\x02\x03"
+
+        # 3. rollback()
+        recorded_bytes.clear()
+        tx.rollback()
+        assert f_text.resolve() in recorded_bytes
+        assert f_bin.resolve() in recorded_bytes
+        assert f_text.read_text() == "orig text"
+        assert f_bin.read_bytes() == b"\x00\x01"
+
+        # 4. _restore_from_backup_file()
+        recorded_bytes.clear()
+        f_text.write_text("corrupted")
+        tx._restore_from_backup_file(tx._get_backup_path(f_text), f_text)
+        assert f_text.resolve() in recorded_bytes
+        assert f_text.read_text() == "orig text"
+
+        # 5. _restore_single_backup()
+        recorded_bytes.clear()
+        f_text.write_text("corrupted again")
+        FileTransaction._restore_single_backup(
+            tx._get_backup_path(f_text), f_text, tx.backup_root, allowed_target_root=ws
+        )
+        assert f_text.resolve() in recorded_bytes
+        assert f_text.read_text() == "orig text"
+
+        # 6. _write_patched_file()
+        recorded_text.clear()
+        _write_patched_file(f_patched, "patched via atomic")
+        assert f_patched.resolve() in recorded_text
+        assert f_patched.read_text() == "patched via atomic"
+
+        # 7. _write_file_with_delay()
+        recorded_text.clear()
+        _write_file_with_delay(f_delayed, "delayed via atomic", delay=0.01)
+        retries = 40
+        while not f_delayed.exists() and retries > 0:
+            time.sleep(0.02)
+            retries -= 1
+        assert f_delayed.resolve() in recorded_text
+        assert f_delayed.read_text() == "delayed via atomic"
+
+    assert not list(ws.rglob("*.patchitright.tmp"))
