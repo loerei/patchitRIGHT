@@ -263,15 +263,33 @@ class TestCrossFileResearchExtractionWorkflows:
         assert "error" in fail_cut
         assert src.read_text() == "A = 1\nB = 200\nC = 3\n"
 
-        # Two conflicting cut_source operations against same source_file must be rejected
+        # Overlapping cut_source operations against same source_file must be rejected
         conflict_cut = patch_file(
+            target_file="consumer.py",
+            replacements=[
+                {"search_content": "X = 0", "source_file": "snippets.py", "source_start_line": 1, "source_end_line": 2, "cut_source": True},
+                {"search_content": "Y = 1", "source_file": "snippets.py", "source_start_line": 2, "source_end_line": 3, "cut_source": True},
+            ],
+        )
+        assert "error" in conflict_cut
+        assert "Overlapping cut_source" in conflict_cut["error"]
+        assert src.read_text() == "A = 1\nB = 200\nC = 3\n"
+
+        # Non-overlapping multi-cut in replacements[] succeeds atomically
+        multi_cut = patch_file(
             target_file="consumer.py",
             replacements=[
                 {"search_content": "X = 0", "source_file": "snippets.py", "source_start_line": 1, "source_end_line": 1, "cut_source": True},
                 {"search_content": "Y = 1", "source_file": "snippets.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
             ],
         )
-        assert "error" in conflict_cut
+        assert multi_cut["success"] is True
+        assert target.read_text() == "A = 1\nB = 200\n"
+        assert src.read_text() == "C = 3\n"
+
+        # Reset for single-cut + inline replacement test
+        src.write_text("A = 1\nB = 200\nC = 3\n", encoding="utf-8")
+        target.write_text("X = 0\nY = 1\n", encoding="utf-8")
 
         # Valid replacements[] item pulling replace_content from source_file slice + cut_source
         ok_res = patch_file(

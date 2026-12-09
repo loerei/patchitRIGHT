@@ -414,3 +414,326 @@ def test_standalone_cut_source_syntax_error_parity(temp_workspace, entrypoint):
         assert not target.exists()
     else:
         assert target.read_text(encoding="utf-8") == "# placeholder\n"
+
+
+def test_monolith_split_multi_cut_and_same_file_imports_order_independent_and_dry_run(temp_workspace):
+    """Extract 2 functions from monolith.ts while inserting imports in one batch (both orders and dry_run->apply)."""
+    from patchitright_mcp.dry_run import apply_last_dry_run
+    from patchitright_mcp.patch_file import patch_file
+
+    monolith_content = (
+        "export const keep = 0;\n"
+        "export function fnA(): number {\n"
+        "  return 1;\n"
+        "}\n"
+        "export function fnB(): number {\n"
+        "  return 2;\n"
+        "}\n"
+        "export const total = fnA() + fnB();\n"
+    )
+    monolith = temp_workspace / "monolith.ts"
+    monolith.write_text(monolith_content, encoding="utf-8")
+
+    # 1. dry_run=True -> apply_last_dry_run with monolith.ts listed FIRST in files[]
+    batch = [
+        {
+            "target_file": "monolith.ts",
+            "action": "patch",
+            "insert_line": 1,
+            "insert_content": "import { fnA } from './a';\nimport { fnB } from './b';",
+        },
+        {
+            "target_file": "a.ts",
+            "action": "write",
+            "source_file": "monolith.ts",
+            "source_symbol": "fnA",
+            "cut_source": True,
+        },
+        {
+            "target_file": "b.ts",
+            "action": "write",
+            "source_file": "monolith.ts",
+            "source_symbol": "fnB",
+            "cut_source": True,
+        },
+    ]
+    dry_res = patch_file(files=batch, dry_run=True)
+    assert dry_res["success"] is True
+    assert not (temp_workspace / "a.ts").exists()
+    assert not (temp_workspace / "b.ts").exists()
+    assert monolith.read_text(encoding="utf-8") == monolith_content
+
+    apply_res = apply_last_dry_run(dry_res["run_id"])
+    assert apply_res["success"] is True
+    assert "export function fnA" in (temp_workspace / "a.ts").read_text(encoding="utf-8")
+    assert "export function fnB" in (temp_workspace / "b.ts").read_text(encoding="utf-8")
+    updated = monolith.read_text(encoding="utf-8")
+    assert "import { fnA } from './a';" in updated
+    assert "import { fnB } from './b';" in updated
+    assert "export function fnA" not in updated
+    assert "export function fnB" not in updated
+    assert "export const total = fnA() + fnB();" in updated
+
+    # 2. Direct dry_run=False with monolith.ts listed LAST
+    monolith.write_text(monolith_content, encoding="utf-8")
+    (temp_workspace / "a.ts").unlink()
+    (temp_workspace / "b.ts").unlink()
+
+    res = patch_file(files=[batch[1], batch[2], batch[0]], dry_run=False)
+    assert res["success"] is True
+    assert "export function fnA" in (temp_workspace / "a.ts").read_text(encoding="utf-8")
+    assert "export function fnB" in (temp_workspace / "b.ts").read_text(encoding="utf-8")
+    assert "import { fnA } from './a';" in monolith.read_text(encoding="utf-8")
+
+
+def test_monolith_split_coalesces_all_single_op_forms_with_modifiers(temp_workspace):
+    """cut_source coalesces cleanly with guarded-range, symbol_scope='body', and classic search/replace with modifiers."""
+    from patchitright_mcp.patch_file import patch_file
+
+    # 1. Guarded line-range edit + cut_source
+    src1 = temp_workspace / "m1.py"
+    src1.write_text("X = 1\ndef helper():\n    return 2\n", encoding="utf-8")
+    res1 = patch_file(
+        files=[
+            {"target_file": "h1.py", "action": "write", "source_file": "m1.py", "source_start_line": 2, "source_end_line": 3, "cut_source": True},
+            {"target_file": "m1.py", "action": "patch", "start_line": 1, "end_line": 1, "start_anchor": "X = 1", "replace_content": "X = 10"},
+        ]
+    )
+    assert res1["success"] is True
+    assert src1.read_text(encoding="utf-8").strip() == "X = 10"
+    assert "def helper" in (temp_workspace / "h1.py").read_text(encoding="utf-8")
+
+    # 2. symbol_scope="body" + cut_source
+    src2 = temp_workspace / "m2.py"
+    src2.write_text("def keep():\n    return 1\n\ndef move_me():\n    return 2\n", encoding="utf-8")
+    res2 = patch_file(
+        files=[
+            {"target_file": "h2.py", "action": "write", "source_file": "m2.py", "source_symbol": "move_me", "cut_source": True},
+            {"target_file": "m2.py", "action": "patch", "symbol_name": "keep", "symbol_scope": "body", "replace_content": "    return 99"},
+        ]
+    )
+    assert res2["success"] is True
+    assert "return 99" in src2.read_text(encoding="utf-8")
+    assert "move_me" not in src2.read_text(encoding="utf-8")
+
+    # 3. Classic search_content/replace_content + expected_occurrences=1 + cut_source
+    src3 = temp_workspace / "m3.py"
+    src3.write_text("VAL = 1\ndef cut_me():\n    return 3\n", encoding="utf-8")
+    res3 = patch_file(
+        files=[
+            {"target_file": "h3.py", "action": "write", "source_file": "m3.py", "source_symbol": "cut_me", "cut_source": True},
+            {"target_file": "m3.py", "action": "patch", "search_content": "VAL = 1", "replace_content": "VAL = 2", "expected_occurrences": 1},
+        ]
+    )
+    assert res3["success"] is True
+    assert src3.read_text(encoding="utf-8").strip() == "VAL = 2"
+
+
+def test_monolith_split_write_with_transforms_and_phase1_precedence(temp_workspace):
+    """action='write' with has_transforms + nested cut_source avoids double-recording, and code_content+source_file errors first."""
+    from patchitright_mcp.patch_file import patch_file
+
+    # 1. Phase 1 mutual-exclusivity precedence: code_content + source_file (even if source_file doesn't exist)
+    res_prec = patch_file(
+        files=[
+            {
+                "action": "write",
+                "target_file": "out.py",
+                "code_content": "x = 1\n",
+                "source_file": "nonexistent.py",
+            }
+        ]
+    )
+    assert "error" in res_prec
+    assert "Cannot provide both 'code_content' and 'source_file'" in res_prec["error"]
+
+    # 2. action="write" with has_transforms=True + nested replacements[] cut_source=True
+    src = temp_workspace / "lib.py"
+    src.write_text("A = 1\nB = 2\n", encoding="utf-8")
+    res_tx = patch_file(
+        files=[
+            {
+                "action": "write",
+                "target_file": "out.py",
+                "code_content": "PLACEHOLDER\n",
+                "replacements": [
+                    {
+                        "search_content": "PLACEHOLDER",
+                        "source_file": "lib.py",
+                        "source_start_line": 2,
+                        "source_end_line": 2,
+                        "cut_source": True,
+                    }
+                ],
+            }
+        ]
+    )
+    assert res_tx["success"] is True
+    assert (temp_workspace / "out.py").read_text(encoding="utf-8") == "B = 2\n"
+    assert src.read_text(encoding="utf-8") == "A = 1\n"
+
+    # 3. Single-file write_file(..., has_transforms=True) validates overlapping cuts & delete_source + cut_source
+    src2 = temp_workspace / "lib2.py"
+    src2.write_text("A = 1\nB = 2\nC = 3\n", encoding="utf-8")
+    res_overlap = write_file(
+        target_file="out2.py",
+        source_file="lib2.py",
+        source_start_line=1,
+        source_end_line=2,
+        cut_source=True,
+        replacements=[
+            {
+                "search_content": "A = 1",
+                "source_file": "lib2.py",
+                "source_start_line": 2,
+                "source_end_line": 3,
+                "cut_source": True,
+            }
+        ],
+    )
+    assert "error" in res_overlap
+    assert "Overlapping cut_source" in res_overlap["error"]
+    assert not (temp_workspace / "out2.py").exists()
+
+
+def test_monolith_split_run_chain_validates_against_pre_edit_contents(temp_workspace):
+    """Coalescing insert_line=1 with a syntax-breaking cut_source rejects with Syntax Error and zero disk writes."""
+    from patchitright_mcp.patch_file import patch_file
+
+    src = temp_workspace / "broken.py"
+    original = "X = 1\ndef fn():\n    return 2\n"
+    src.write_text(original, encoding="utf-8")
+
+    res = patch_file(
+        files=[
+            {"target_file": "out.txt", "action": "write", "source_file": "broken.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
+            {"target_file": "broken.py", "action": "patch", "insert_line": 1, "insert_content": "# header"},
+        ]
+    )
+    assert "error" in res
+    assert "Syntax Error" in res["error"]
+    assert src.read_text(encoding="utf-8") == original
+    assert not (temp_workspace / "out.txt").exists()
+
+
+def test_monolith_split_mid_batch_concurrent_edit_optimistic_lock(temp_workspace, monkeypatch):
+    """Real mid-batch concurrent edit to monolith.ts aborts multi-cut batch and preserves external edit."""
+    from patchitright_mcp.patch_file import patch_file
+    from patchitright_mcp.validators import ValidationService
+
+    monolith = temp_workspace / "monolith.ts"
+    monolith.write_text(
+        "export const keep = 0;\nexport function fnA() { return 1; }\nexport function fnB() { return 2; }\n",
+        encoding="utf-8",
+    )
+
+    real_validate = ValidationService.validate_file
+
+    def _mutate_monolith(self, filename, content, original_content=None):
+        monolith.write_text("// external concurrent edit\n", encoding="utf-8")
+        return real_validate(self, filename, content, original_content)
+
+    monkeypatch.setattr(ValidationService, "validate_file", _mutate_monolith)
+
+    res = patch_file(
+        files=[
+            {"target_file": "a.ts", "action": "write", "source_file": "monolith.ts", "source_symbol": "fnA", "cut_source": True},
+            {"target_file": "monolith.ts", "action": "patch", "insert_line": 1, "insert_content": "import { fnA } from './a';"},
+        ]
+    )
+    assert "error" in res
+    assert "Optimistic Locking Conflict" in res["error"]
+    assert monolith.read_text(encoding="utf-8") == "// external concurrent edit\n"
+    assert not (temp_workspace / "a.ts").exists()
+
+
+def test_monolith_split_conflict_rejections_and_skip_unmatched_atomic_abort(temp_workspace):
+    """Conflicting combinations and skip_unmatched=True on coalesced/consumer cut_source abort atomically."""
+    from patchitright_mcp.patch_file import patch_file
+
+    monolith = temp_workspace / "monolith.py"
+    original = "A = 1\nB = 2\nC = 3\n"
+    monolith.write_text(original, encoding="utf-8")
+
+    # 1. cut_source + same-file action="write" rejected
+    res_write = patch_file(
+        files=[
+            {"target_file": "a.py", "action": "write", "source_file": "monolith.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
+            {"target_file": "monolith.py", "action": "write", "code_content": "Z = 9\n", "allow_overwrite": True},
+        ]
+    )
+    assert "error" in res_write
+    assert monolith.read_text(encoding="utf-8") == original
+    assert not (temp_workspace / "a.py").exists()
+
+    # 2. cut_source + same-file action="delete" rejected
+    res_del = patch_file(
+        files=[
+            {"target_file": "a.py", "action": "write", "source_file": "monolith.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
+            {"target_file": "monolith.py", "action": "delete"},
+        ]
+    )
+    assert "error" in res_del
+    assert monolith.read_text(encoding="utf-8") == original
+
+    # 3. cut_source + same-file patch_content rejected
+    res_diff = patch_file(
+        files=[
+            {"target_file": "a.py", "action": "write", "source_file": "monolith.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
+            {"target_file": "monolith.py", "action": "patch", "patch_content": "@@ -1,1 +1,1 @@\n-A = 1\n+A = 9\n"},
+        ]
+    )
+    assert "error" in res_diff
+    assert monolith.read_text(encoding="utf-8") == original
+
+    # 4. delete_source + same-file target_file rejected
+    res_del_src = patch_file(
+        files=[
+            {"target_file": "a.py", "action": "write", "source_file": "monolith.py", "delete_source": True},
+            {"target_file": "monolith.py", "action": "patch", "search_content": "A = 1", "replace_content": "A = 9"},
+        ]
+    )
+    assert "error" in res_del_src
+    assert monolith.read_text(encoding="utf-8") == original
+
+    # 5a. skip_unmatched=True (item-level and top-level) on coalesced monolith.py aborts atomically
+    for top_skip, item_skip in ((False, True), (True, False)):
+        res_skip_src = patch_file(
+            skip_unmatched=top_skip,
+            files=[
+                {"target_file": "a.py", "action": "write", "source_file": "monolith.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
+                {"target_file": "monolith.py", "action": "patch", "search_content": "NO_SUCH_LINE", "replace_content": "X = 0", "skip_unmatched": item_skip},
+            ],
+        )
+        assert "error" in res_skip_src
+        assert monolith.read_text(encoding="utf-8") == original
+        assert not (temp_workspace / "a.py").exists()
+
+    # 5b. skip_unmatched=True on consumer action="patch" carrying cut_source or delete_source aborts atomically
+    other = temp_workspace / "other.py"
+    other.write_text("K = 1\n", encoding="utf-8")
+    consumer = temp_workspace / "consumer.py"
+    consumer.write_text("M = 1\n", encoding="utf-8")
+
+    for mode_kwargs in (
+        {"source_start_line": 2, "source_end_line": 2, "cut_source": True},
+        {"delete_source": True},
+    ):
+        res_skip_cons = patch_file(
+            skip_unmatched=True,
+            files=[
+                {"target_file": "other.py", "action": "patch", "search_content": "K = 1", "replace_content": "K = 2"},
+                {
+                    "target_file": "consumer.py",
+                    "action": "patch",
+                    "search_content": "NO_SUCH_LINE",
+                    "source_file": "monolith.py",
+                    **mode_kwargs,
+                },
+            ],
+        )
+        assert "error" in res_skip_cons
+        assert monolith.exists()
+        assert monolith.read_text(encoding="utf-8") == original
+        assert other.read_text(encoding="utf-8") == "K = 1\n"
+        assert consumer.read_text(encoding="utf-8") == "M = 1\n"
