@@ -208,7 +208,7 @@ def _process_single_file_in_memory(
                         insert_line=item["insert_line"],
                         insert_content=item["insert_content"],
                         auto_indent=item["auto_indent"],
-                        validate=(idx == len(sorted_resolved_items) - 1)
+                        validate=False,
                     )
                 elif scope in ("full", "body"):
                     b_range = item["body_range"]
@@ -237,7 +237,7 @@ def _process_single_file_in_memory(
                         symbol_scope=scope,
                         is_expression=is_expr,
                         delimiter_type=delim_type,
-                        validate=(idx == len(sorted_resolved_items) - 1),
+                        validate=False,
                     )
                 elif item.get("is_guarded_range"):
                     temp_content, occurrences_cnt = r_engine.apply_line_range_patch(
@@ -247,7 +247,7 @@ def _process_single_file_in_memory(
                         line_filter=r.get("line_filter"),
                         start_anchor=r.get("start_anchor"),
                         end_anchor=r.get("end_anchor"),
-                        validate=(idx == len(sorted_resolved_items) - 1),
+                        validate=False,
                         auto_indent=bool(r.get("auto_indent", auto_indent)),
                     )
                 else:
@@ -265,7 +265,7 @@ def _process_single_file_in_memory(
                         symbol_name=sym_name,
                         line_filter=r.get("line_filter"),
                         did_you_mean=is_suggest,
-                        validate=(idx == len(sorted_resolved_items) - 1),
+                        validate=False,
                         auto_indent=bool(r.get("auto_indent", auto_indent)),
                         expected_occurrences=r.get("expected_occurrences", expected_occurrences),
                     )
@@ -278,6 +278,13 @@ def _process_single_file_in_memory(
                 last_linter_warnings = list(all_warnings) + list(getattr(r_engine, "linter_warnings", []))
                 executed_engines.append(r_engine)
                 final_engine = r_engine
+
+            if not bypass_validation and final_engine is not None:
+                norm_original = contents.replace("\r\n", "\n").replace("\r", "")
+                norm_patched = temp_content.replace("\r\n", "\n").replace("\r", "")
+                final_engine.validator.validate_file(target_file, norm_patched, norm_original)
+                final_engine.linter_warnings = final_engine.validator.lint_file(target_file, norm_patched)
+                last_linter_warnings = list(all_warnings) + list(final_engine.linter_warnings)
 
             if len(sorted_resolved_items) > 1:
                 from .symbol_checker import extract_declarations, detect_net_omitted_symbols

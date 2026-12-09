@@ -20,7 +20,13 @@ from .self_mod_safety import (
     run_startup_recovery,
     trigger_jcodemunch_sync,
 )
-from .source_resolver import ResolvedSource, build_cut_source_replacements, resolve_source_slice
+from .source_resolver import (
+    ResolvedSource,
+    build_cut_source_replacements,
+    merge_patch_item_with_cuts,
+    resolve_source_slice,
+    validate_source_mutations,
+)
 from .transaction import FileTransaction, read_file_snapshot
 from .tx_executor import (
     execute_file_plan,
@@ -181,7 +187,7 @@ def _resolve_and_record_source(
     storage_path: Optional[str],
     bypass_validation: bool,
     allow_binary: bool,
-    source_mutations: dict[Path, ResolvedSource],
+    source_mutations: dict[Path, list[ResolvedSource]],
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[Optional[ResolvedSource], Optional[dict]]:
     """Resolve a source_file slice and track delete_source/cut_source mutations cleanly."""
@@ -206,12 +212,7 @@ def _resolve_and_record_source(
     assert resolved is not None
 
     if resolved.source_action in ("delete", "patch"):
-        if resolved.source_path in source_mutations:
-            return None, _create_error_response(
-                f"Error: Multiple conflicting cut_source/delete_source operations target '{resolved.source_file}'.",
-                target_file=resolved.source_file,
-            )
-        source_mutations[resolved.source_path] = resolved
+        source_mutations.setdefault(resolved.source_path, []).append(resolved)
     return resolved, None
 
 
@@ -228,7 +229,7 @@ def _prepare_patch_item_sources(
     cwd: Path,
     storage_path: Optional[str],
     bypass_validation: bool,
-    source_mutations: dict[Path, ResolvedSource],
+    source_mutations: dict[Path, list[ResolvedSource]],
     resolve_top_source: bool = True,
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[dict[str, Any], Optional[dict]]:
@@ -308,8 +309,10 @@ def _execute_write_item(
     workspace: Workspace,
     storage_path: Optional[str],
     bypass_validation: bool,
-    source_mutations: dict[Path, ResolvedSource],
+    source_mutations: dict[Path, list[ResolvedSource]],
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+    pre_resolved_source: Optional[ResolvedSource] = None,
+    pre_prepared_item: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict]]:
     """Prepare a single create/overwrite operation from code_content or source_file."""
     filter_err = _check_path_filters(target_path, cwd, item.get("folder_filter"), item.get("file_filter"))
@@ -354,19 +357,22 @@ def _execute_write_item(
     has_transforms = any(item.get(k) is not None for k in _TRANSFORM_KEYS)
     is_binary = False
     if source_file is not None:
-        resolved, err = _resolve_and_record_source(
-            item,
-            workspace=workspace,
-            cwd=cwd,
-            storage_path=storage_path,
-            bypass_validation=bypass_validation,
-            allow_binary=not has_transforms,
-            source_mutations=source_mutations,
-            raw_bytes_cache=raw_bytes_cache,
-        )
-        if err:
-            return None, err
-        assert resolved is not None
+        if pre_resolved_source is not None:
+            resolved = pre_resolved_source
+        else:
+            resolved, err = _resolve_and_record_source(
+                item,
+                workspace=workspace,
+                cwd=cwd,
+                storage_path=storage_path,
+                bypass_validation=bypass_validation,
+                allow_binary=not has_transforms,
+                source_mutations=source_mutations,
+                raw_bytes_cache=raw_bytes_cache,
+            )
+            if err:
+                return None, err
+            assert resolved is not None
         initial_content: Union[str, bytes] = resolved.content
         is_binary = resolved.is_binary
         if resolved.is_sliced and isinstance(initial_content, str) and initial_content and not initial_content.endswith("\n"):
@@ -387,18 +393,21 @@ def _execute_write_item(
 
     if has_transforms:
         assert isinstance(initial_content, str)
-        prepared, prep_err = _prepare_patch_item_sources(
-            item,
-            workspace=workspace,
-            cwd=cwd,
-            storage_path=storage_path,
-            bypass_validation=bypass_validation,
-            source_mutations=source_mutations,
-            resolve_top_source=False,
-            raw_bytes_cache=raw_bytes_cache,
-        )
-        if prep_err:
-            return None, prep_err
+        if pre_prepared_item is not None:
+            prepared = pre_prepared_item
+        else:
+            prepared, prep_err = _prepare_patch_item_sources(
+                item,
+                workspace=workspace,
+                cwd=cwd,
+                storage_path=storage_path,
+                bypass_validation=bypass_validation,
+                source_mutations=source_mutations,
+                resolve_top_source=False,
+                raw_bytes_cache=raw_bytes_cache,
+            )
+            if prep_err:
+                return None, prep_err
 
         transform_kwargs = {
             k: v for k, v in prepared.items()
@@ -497,7 +506,7 @@ def _execute_delete_item(
 
 
 def _append_source_mutations(
-    source_mutations: dict[Path, ResolvedSource],
+    source_mutations: dict[Path, list[ResolvedSource]],
     target_paths_norm: set[str],
     transaction: FileTransaction,
     original_contents: dict[str, Union[str, bytes]],
@@ -507,38 +516,48 @@ def _append_source_mutations(
     storage_path: Optional[str] = None,
     bypass_validation: bool = False,
 ) -> Optional[dict]:
-    """Attach cut_source/delete_source mutations to transaction plan."""
-    for source_path, resolved in source_mutations.items():
-        if os.path.normcase(str(source_path)) in target_paths_norm:
-            return _create_error_response(
-                f"Error: Source file '{resolved.source_file}' cannot also be a target_file when cut_source or delete_source is enabled.",
-                target_file=resolved.source_file,
-            )
-        transaction.register_file(source_path, original_bytes=resolved.original_bytes)
-        original_contents[str(source_path)] = resolved.original_content
-        original_contents[resolved.source_file] = resolved.original_content
-        if resolved.source_action == "delete":
+    """Attach standalone cut_source/delete_source mutations to transaction plan."""
+    for source_path, mutations in source_mutations.items():
+        if not mutations:
+            continue
+        norm_src = os.path.normcase(str(source_path))
+        first = mutations[0]
+        if first.source_action == "delete":
+            if norm_src in target_paths_norm:
+                return _create_error_response(
+                    f"Error: Source file '{first.source_file}' cannot also be a target_file when delete_source is enabled.",
+                    target_file=first.source_file,
+                )
+            transaction.register_file(source_path, original_bytes=first.original_bytes)
+            original_contents[str(source_path)] = first.original_content
+            original_contents[first.source_file] = first.original_content
             modifications[source_path] = None
             processed_files.append({
-                "target_file": resolved.source_file,
+                "target_file": first.source_file,
                 "target_path": source_path,
                 "patched_content": None,
-                "file_content": resolved.original_content,
+                "file_content": first.original_content,
                 "file_exists": True,
                 "action": "delete",
-                "is_binary": resolved.is_binary,
+                "is_binary": first.is_binary,
                 "occurrences": 1,
                 "warnings": [],
                 "suggestion": "",
                 "engine": None,
             })
         else:
-            assert isinstance(resolved.original_content, str)
-            cut_replacements = build_cut_source_replacements([resolved])
+            if norm_src in target_paths_norm:
+                # Already coalesced into the target action="patch" item in Phase 2
+                continue
+            transaction.register_file(source_path, original_bytes=first.original_bytes)
+            original_contents[str(source_path)] = first.original_content
+            original_contents[first.source_file] = first.original_content
+            assert isinstance(first.original_content, str)
+            cut_replacements = build_cut_source_replacements(mutations)
             patched_source, occurrences, warnings, suggestion, err, engine = _process_single_file_in_memory(
-                target_file=resolved.source_file,
+                target_file=first.source_file,
                 target_path=source_path,
-                file_content=resolved.original_content,
+                file_content=first.original_content,
                 bypass_validation=bypass_validation,
                 cwd=cwd,
                 storage_path=storage_path,
@@ -550,15 +569,15 @@ def _append_source_mutations(
                     if "Syntax Error:" in err_msg:
                         wrapped = dict(err)
                         detail = err_msg.split("Syntax Error:", 1)[1].strip()
-                        wrapped["error"] = f"Syntax Error in source_file '{resolved.source_file}' after cut_source: {detail}"
-                        return _create_error_response(wrapped, target_file=resolved.source_file)
-                return _create_error_response(err, target_file=resolved.source_file)
+                        wrapped["error"] = f"Syntax Error in source_file '{first.source_file}' after cut_source: {detail}"
+                        return _create_error_response(wrapped, target_file=first.source_file)
+                return _create_error_response(err, target_file=first.source_file)
             modifications[source_path] = patched_source
             processed_files.append({
-                "target_file": resolved.source_file,
+                "target_file": first.source_file,
                 "target_path": source_path,
                 "patched_content": patched_source,
-                "file_content": resolved.original_content,
+                "file_content": first.original_content,
                 "file_exists": True,
                 "action": "patch",
                 "is_binary": False,
@@ -729,9 +748,86 @@ def patch_file(  # noqa: C901 # NOSONAR
     skipped_files: list[dict[str, str]] = []
     modifications: dict[Path, Optional[Union[str, bytes]]] = {}
     original_contents: dict[str, Union[str, bytes]] = {}
-    source_mutations: dict[Path, ResolvedSource] = {}
+    source_mutations: dict[Path, list[ResolvedSource]] = {}
     raw_bytes_cache: dict[str, Optional[bytes]] = {}
+    pre_resolved_sources: dict[int, ResolvedSource] = {}
+    pre_prepared_items: dict[int, dict[str, Any]] = {}
+    mutating_consumer_indices: set[int] = set()
 
+    # Phase 1: Resolve all source_file slices across the batch and validate mutations
+    for file_idx, (item, target_path) in enumerate(zip(file_items, resolved_paths)):
+        action = item.get("action", "patch")
+        before_count = sum(len(v) for v in source_mutations.values())
+        if action == "write":
+            code_content = item.get("code_content")
+            if code_content is None:
+                code_content = item.get("content")
+            has_transforms = any(item.get(k) is not None for k in _TRANSFORM_KEYS)
+            if item.get("source_file") is not None and code_content is None:
+                resolved, err = _resolve_and_record_source(
+                    item,
+                    workspace=workspace,
+                    cwd=cwd,
+                    storage_path=storage_path,
+                    bypass_validation=bypass_validation,
+                    allow_binary=not has_transforms,
+                    source_mutations=source_mutations,
+                    raw_bytes_cache=raw_bytes_cache,
+                )
+                if err:
+                    if multi_file_mode:
+                        return _create_error_response(err, file_index=file_idx)
+                    return err
+                assert resolved is not None
+                pre_resolved_sources[file_idx] = resolved
+            if has_transforms:
+                prepared, prep_err = _prepare_patch_item_sources(
+                    item,
+                    workspace=workspace,
+                    cwd=cwd,
+                    storage_path=storage_path,
+                    bypass_validation=bypass_validation,
+                    source_mutations=source_mutations,
+                    resolve_top_source=False,
+                    raw_bytes_cache=raw_bytes_cache,
+                )
+                if prep_err:
+                    if multi_file_mode:
+                        return _create_error_response(prep_err, file_index=file_idx)
+                    return prep_err
+                pre_prepared_items[file_idx] = prepared
+        elif action == "patch":
+            prepared_item, prep_err = _prepare_patch_item_sources(
+                item,
+                workspace=workspace,
+                cwd=cwd,
+                storage_path=storage_path,
+                bypass_validation=bypass_validation,
+                source_mutations=source_mutations,
+                resolve_top_source=True,
+                raw_bytes_cache=raw_bytes_cache,
+            )
+            if prep_err:
+                if multi_file_mode:
+                    return _create_error_response(prep_err, file_index=file_idx)
+                return prep_err
+            pre_prepared_items[file_idx] = prepared_item
+
+        after_count = sum(len(v) for v in source_mutations.values())
+        if after_count > before_count:
+            mutating_consumer_indices.add(file_idx)
+
+    val_err = validate_source_mutations(source_mutations, file_items, resolved_paths)
+    if val_err:
+        return _create_error_response(val_err, target_file=val_err.get("target_file"))
+
+    cut_mutations_by_norm: dict[str, list[ResolvedSource]] = {
+        os.path.normcase(str(src_path)): muts
+        for src_path, muts in source_mutations.items()
+        if muts and muts[0].source_action == "patch"
+    }
+
+    # Phase 2: Execute each file item using pre-resolved handoff and coalesced cut_source slices
     for file_idx, (item, target_path) in enumerate(zip(file_items, resolved_paths)):
         tf = item["target_file"]
         action = item.get("action", "patch")
@@ -747,6 +843,8 @@ def patch_file(  # noqa: C901 # NOSONAR
                 bypass_validation=bypass_validation,
                 source_mutations=source_mutations,
                 raw_bytes_cache=raw_bytes_cache,
+                pre_resolved_source=pre_resolved_sources.get(file_idx),
+                pre_prepared_item=pre_prepared_items.get(file_idx),
             )
             if err:
                 if multi_file_mode:
@@ -794,23 +892,15 @@ def patch_file(  # noqa: C901 # NOSONAR
                 **extra_nf,
             )
 
-        prepared_item, prep_err = _prepare_patch_item_sources(
-            item,
-            workspace=workspace,
-            cwd=cwd,
-            storage_path=storage_path,
-            bypass_validation=bypass_validation,
-            source_mutations=source_mutations,
-            resolve_top_source=True,
-            raw_bytes_cache=raw_bytes_cache,
-        )
-        if prep_err:
-            if multi_file_mode:
-                return _create_error_response(prep_err, file_index=file_idx)
-            return prep_err
+        prepared_item = pre_prepared_items[file_idx]
+        norm_target = os.path.normcase(str(target_path))
+        if norm_target in cut_mutations_by_norm:
+            cut_replacements = build_cut_source_replacements(cut_mutations_by_norm[norm_target])
+            prepared_item = merge_patch_item_with_cuts(prepared_item, cut_replacements)
 
         item_kwargs = dict(prepared_item)
-        item_skip_unmatched = bool(item_kwargs.pop("skip_unmatched", False))
+        raw_skip_unmatched = bool(item_kwargs.pop("skip_unmatched", False))
+        item_skip_unmatched = False if file_idx in mutating_consumer_indices else raw_skip_unmatched
         for k in ("target_file", "target_path", "file_content", "bypass_validation", "cwd", "storage_path", "action"):
             item_kwargs.pop(k, None)
 
@@ -966,7 +1056,7 @@ def write_file(
         **kwargs,
     }
 
-    source_mutations: dict[Path, ResolvedSource] = {}
+    source_mutations: dict[Path, list[ResolvedSource]] = {}
     raw_bytes_cache: dict[str, Optional[bytes]] = {}
     pf, err = _execute_write_item(
         item=item,
@@ -982,6 +1072,10 @@ def write_file(
     if err:
         return err
     assert pf is not None
+
+    val_err = validate_source_mutations(source_mutations, [{"action": "write", **item}], [target_path])
+    if val_err:
+        return _create_error_response(val_err, target_file=val_err.get("target_file"))
 
     transaction = FileTransaction(resolve_transaction_root(cwd))
     transaction.register_file(target_path, original_bytes=pf["original_bytes"])

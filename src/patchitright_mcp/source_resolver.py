@@ -51,6 +51,105 @@ def build_cut_source_replacements(slices: list[ResolvedSource]) -> list[dict[str
     return replacements
 
 
+_SINGLE_OP_PRIMARY_KEYS = (
+    "search_content",
+    "replace_content",
+    "insert_line",
+    "insert_content",
+    "symbol_name",
+)
+_SINGLE_OP_MODIFIER_KEYS = (
+    "symbol_scope",
+    "start_line",
+    "end_line",
+    "start_anchor",
+    "end_anchor",
+    "line_filter",
+    "allow_multiple",
+    "expected_occurrences",
+    "auto_indent",
+    "did_you_mean",
+)
+
+
+def validate_source_mutations(
+    source_mutations: dict[Path, list[ResolvedSource]],
+    file_items: list[dict[str, Any]],
+    resolved_paths: list[Path],
+) -> Optional[dict]:
+    """Validate delete_source exclusivity, cut_source non-overlap, and target compatibility."""
+    target_map: dict[str, list[dict[str, Any]]] = {}
+    for item, target_path in zip(file_items, resolved_paths):
+        norm_target = os.path.normcase(str(target_path))
+        target_map.setdefault(norm_target, []).append(item)
+
+    for source_path, mutations in source_mutations.items():
+        if not mutations:
+            continue
+        norm_src = os.path.normcase(str(source_path))
+        src_label = mutations[0].source_file
+        target_items = target_map.get(norm_src, [])
+
+        has_delete = any(m.source_action == "delete" for m in mutations)
+        if has_delete:
+            if len(mutations) > 1:
+                return {
+                    "error": f"Error: Multiple conflicting cut_source/delete_source operations target '{src_label}'.",
+                    "target_file": src_label,
+                }
+            if target_items:
+                return {
+                    "error": f"Error: Source file '{src_label}' cannot also be a target_file when delete_source is enabled.",
+                    "target_file": src_label,
+                }
+            continue
+
+        sorted_cuts = sorted(mutations, key=lambda m: (m.start_line or 0, m.end_line or 0))
+        for prev, nxt in zip(sorted_cuts, sorted_cuts[1:]):
+            if prev.end_line is None or nxt.start_line is None or prev.end_line >= nxt.start_line:
+                return {
+                    "error": (
+                        f"Error: Overlapping cut_source slices on '{src_label}' "
+                        f"(lines {prev.start_line}-{prev.end_line} and {nxt.start_line}-{nxt.end_line})."
+                    ),
+                    "target_file": src_label,
+                }
+
+        for t_item in target_items:
+            action = t_item.get("action", "patch")
+            if action in ("write", "delete"):
+                return {
+                    "error": f"Error: Source file '{src_label}' cannot combine cut_source with action='{action}'.",
+                    "target_file": src_label,
+                }
+            if t_item.get("patch_content") is not None:
+                return {
+                    "error": f"Error: Source file '{src_label}' cannot combine cut_source with 'patch_content'.",
+                    "target_file": src_label,
+                }
+
+    return None
+
+
+def merge_patch_item_with_cuts(
+    item: dict[str, Any],
+    cut_replacements: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Coalesce cut_source deletions into an action='patch' item without leaking top-level modifiers."""
+    merged = dict(item)
+    if merged.get("replacements") is None:
+        first_op: dict[str, Any] = {}
+        for key in (*_SINGLE_OP_PRIMARY_KEYS, *_SINGLE_OP_MODIFIER_KEYS):
+            val = merged.pop(key, None)
+            if val is not None:
+                first_op[key] = val
+        merged["replacements"] = ([first_op] if first_op else []) + list(cut_replacements)
+    else:
+        merged["replacements"] = list(merged["replacements"]) + list(cut_replacements)
+    merged["skip_unmatched"] = False
+    return merged
+
+
 def resolve_source_slice(
     workspace: Workspace,
     cwd: Path,
