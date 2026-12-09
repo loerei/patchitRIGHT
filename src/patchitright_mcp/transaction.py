@@ -2,10 +2,64 @@ import os
 import shutil
 import hashlib
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
 from .fs_atomic import atomic_write_bytes, atomic_write_text
+
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class FileSnapshot:
+    raw_bytes: Optional[bytes]
+    content: Union[str, bytes]
+    exists: bool
+    is_binary: bool
+
+
+def read_file_snapshot(
+    target_path: Path,
+    *,
+    allow_binary: bool = False,
+    raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+) -> tuple[Optional[FileSnapshot], Optional[dict]]:
+    """Read raw bytes once (cached by normcase resolved path) and project per caller's allow_binary mode."""
+    try:
+        resolved = target_path.resolve()
+        norm_key = os.path.normcase(str(resolved))
+    except OSError as e:
+        return None, {"error": f"Failed to read file: {e}"}
+
+    if raw_bytes_cache is not None and norm_key in raw_bytes_cache:
+        raw_bytes = raw_bytes_cache[norm_key]
+    else:
+        try:
+            raw_bytes = resolved.read_bytes()
+        except FileNotFoundError:
+            raw_bytes = None
+        except OSError as e:
+            return None, {"error": f"Failed to read file: {e}"}
+        if raw_bytes_cache is not None:
+            raw_bytes_cache[norm_key] = raw_bytes
+
+    if raw_bytes is None:
+        return FileSnapshot(raw_bytes=None, content="", exists=False, is_binary=False), None
+
+    has_null = b"\x00" in raw_bytes
+    if not allow_binary:
+        content = raw_bytes.decode("utf-8", errors="replace")
+        return FileSnapshot(raw_bytes=raw_bytes, content=content, exists=True, is_binary=has_null), None
+
+    if has_null:
+        return FileSnapshot(raw_bytes=raw_bytes, content=raw_bytes, exists=True, is_binary=True), None
+    try:
+        decoded_utf8 = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return FileSnapshot(raw_bytes=raw_bytes, content=raw_bytes, exists=True, is_binary=True), None
+    return FileSnapshot(raw_bytes=raw_bytes, content=decoded_utf8, exists=True, is_binary=False), None
+
 
 class FileTransaction:
     """Manages transactional backup, rollback, and startup recovery of files."""
@@ -18,20 +72,35 @@ class FileTransaction:
         self.backup_root = self.workspace_root / self.BACKUP_DIR / "backups"
         self._backups = []  # List of tuples: (target_path, original_bytes, original_hash, backup_path)
 
-    def register_file(self, target_path: Path) -> str:
-        """Reads target file, records its state, and returns original content as string."""
+    def register_file(
+        self,
+        target_path: Path,
+        original_bytes: Union[bytes, None, object] = _UNSET,
+    ) -> str:
+        """Records target file state from an optional pre-read snapshot or disk, returning original text."""
         target_abs = target_path.resolve()
-        if not target_abs.exists():
-            original_bytes = None
+        if original_bytes is _UNSET:
+            if not target_abs.exists():
+                resolved_bytes: Optional[bytes] = None
+                original_hash = hashlib.sha256(b"").hexdigest()
+                original_content = ""
+            else:
+                resolved_bytes = target_abs.read_bytes()
+                original_hash = hashlib.sha256(resolved_bytes).hexdigest()
+                original_content = resolved_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        elif original_bytes is None:
+            resolved_bytes = None
             original_hash = hashlib.sha256(b"").hexdigest()
             original_content = ""
+        elif isinstance(original_bytes, bytes):
+            resolved_bytes = original_bytes
+            original_hash = hashlib.sha256(resolved_bytes).hexdigest()
+            original_content = resolved_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
         else:
-            original_bytes = target_abs.read_bytes()
-            original_hash = hashlib.sha256(original_bytes).hexdigest()
-            original_content = original_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            raise TypeError(f"original_bytes must be bytes or None, got {type(original_bytes).__name__}")
 
         backup_path = self._get_backup_path(target_abs)
-        self._backups.append((target_abs, original_bytes, original_hash, backup_path))
+        self._backups.append((target_abs, resolved_bytes, original_hash, backup_path))
 
         return original_content
 
