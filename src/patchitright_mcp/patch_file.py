@@ -25,10 +25,9 @@ from .transaction import FileTransaction
 from .tx_executor import (
     execute_file_plan,
     generate_diff,
-    resolve_common_workspace_root,
 )
 from .validators import SyntaxValidationError, ValidationService
-from .workspace import Workspace
+from .workspace import Workspace, resolve_transaction_root
 
 __all__ = [
     "apply_last_dry_run",
@@ -819,8 +818,7 @@ def patch_file(  # noqa: C901 # NOSONAR
             skipped_files=skipped_files,
         )
 
-    all_touched_paths = [pf["target_path"] for pf in processed_files] + list(source_mutations.keys())
-    workspace_root = resolve_common_workspace_root(all_touched_paths, cwd)
+    workspace_root = resolve_transaction_root(cwd)
     transaction = FileTransaction(workspace_root)
     for pf in processed_files:
         transaction.register_file(pf["target_path"])
@@ -937,8 +935,7 @@ def write_file(
         return err
     assert pf is not None
 
-    all_touched = [target_path] + list(source_mutations.keys())
-    transaction = FileTransaction(resolve_common_workspace_root(all_touched, cwd))
+    transaction = FileTransaction(resolve_transaction_root(cwd))
     transaction.register_file(target_path)
 
     original_contents: dict[str, Union[str, bytes]] = {
@@ -967,16 +964,3 @@ def write_file(
         dry_run=dry_run,
         multi_file_mode=False,
     )
-
-
-def _resolve_workspace_root(patches: list[dict], workspace: Workspace, cwd: Path) -> Path:
-    """Resolve single common workspace root for list of patch item dicts."""
-    target_paths = []
-    for p in patches:
-        tf = p.get("target_file")
-        if tf:
-            try:
-                target_paths.append(workspace.resolve_safe_path(tf))
-            except ValueError:
-                pass
-    return resolve_common_workspace_root(target_paths, cwd)

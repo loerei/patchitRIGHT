@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import difflib
-import os
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -12,19 +11,6 @@ from .retry_stash import is_current_op_cancelled
 from .run_cache import get_cache
 from .self_mod_safety import _commit_or_defer_transaction
 from .transaction import FileTransaction
-
-
-def resolve_common_workspace_root(paths: list[Path], cwd: Path) -> Path:
-    """Resolve a single common ancestor directory for a list of target paths."""
-    if not paths:
-        return cwd
-    parent_dirs = [p.parent.resolve() for p in paths]
-    if len(parent_dirs) == 1:
-        return parent_dirs[0]
-    try:
-        return Path(os.path.commonpath([str(d) for d in parent_dirs]))
-    except ValueError:
-        return cwd
 
 
 def generate_diff(

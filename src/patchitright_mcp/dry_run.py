@@ -6,7 +6,8 @@ from typing import Optional
 from .diagnostics import _create_error_response
 from .run_cache import compute_content_hash, get_cache
 from .transaction import FileTransaction
-from .tx_executor import execute_file_plan, resolve_common_workspace_root
+from .tx_executor import execute_file_plan
+from .workspace import resolve_transaction_root
 
 
 def _verify_dry_run_hashes(files: list[dict]) -> Optional[dict]:
@@ -57,8 +58,7 @@ def apply_last_dry_run(run_id: str) -> dict:
         return _create_error_response(error_response)
 
     cwd = Path.cwd().resolve()
-    target_paths = [f["target_path"] for f in files]
-    workspace_root = resolve_common_workspace_root(target_paths, cwd)
+    workspace_root = resolve_transaction_root(cwd)
 
     transaction = FileTransaction(workspace_root)
     modifications: dict[Path, Optional[str | bytes]] = {}

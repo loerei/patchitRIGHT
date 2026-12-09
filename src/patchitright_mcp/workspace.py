@@ -68,10 +68,12 @@ class Workspace:
         return resolved_path
 
     def find_workspace_root(self, path: Path) -> Path:
-        """Walk up to locate a project root using common anchor files."""
+        """Walk up to locate a project root using common anchor files, never escaping above self.cwd."""
         current = path.resolve()
         if current.is_file() or not current.exists():
             current = current.parent
+        if current == self.cwd:
+            return current
         anchors = {".git", ".gitignore", "pyproject.toml", "package.json", "go.mod", "cargo.toml", ".patchitRIGHT"}
         search_parents = [current]
         for p in current.parents:
@@ -85,3 +87,8 @@ class Workspace:
             if any((parent / anchor).exists() for anchor in anchors):
                 return parent
         return current
+
+
+def resolve_transaction_root(cwd: Optional[Path] = None) -> Path:
+    """Resolve the canonical workspace root anchored to cwd without escaping above cwd."""
+    return (cwd or Path.cwd()).resolve()
