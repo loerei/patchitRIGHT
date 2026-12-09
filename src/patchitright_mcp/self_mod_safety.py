@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional, Union
+from .fs_atomic import atomic_write_text
 from .transaction import FileTransaction
 from .workspace import resolve_transaction_root
 
@@ -90,16 +91,15 @@ def _write_file_with_delay(path: Path, content: str, delay: Optional[float] = No
         if actual_delay > 0 and _SHUTDOWN_EVENT.wait(actual_delay):
             return
         try:
-            with open(path, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
+            atomic_write_text(path, content, encoding="utf-8", newline="")
             trigger_jcodemunch_sync(path)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[PATCHITRIGHT] Warning: Delayed file write failed for {path}: {e}", file=sys.stderr)
 
     try:
         threading.Thread(target=worker, daemon=True).start()
     except Exception as e:
-        print(f"[PATCHITRIGHT] Warning: Failed to spawn jcodemunch sync thread: {e}", file=sys.stderr)
+        print(f"[PATCHITRIGHT] Warning: Failed to spawn delayed file write thread: {e}", file=sys.stderr)
 
 
 def _write_patched_file(target_path: Path, content: str) -> None:
@@ -112,8 +112,7 @@ def _write_patched_file(target_path: Path, content: str) -> None:
     if is_self_mod:
         _write_file_with_delay(target_path, content)
     else:
-        with open(target_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+        atomic_write_text(target_path, content, encoding="utf-8", newline="")
         trigger_jcodemunch_sync(target_path)
 
 

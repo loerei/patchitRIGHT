@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from typing import Optional, Union
 
+from .fs_atomic import atomic_write_bytes, atomic_write_text
+
 class FileTransaction:
     """Manages transactional backup, rollback, and startup recovery of files."""
 
@@ -60,15 +62,17 @@ class FileTransaction:
                 backup_dir.unlink()
             except Exception:
                 pass
+        if os.name != "nt":
+            os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+        else:
+            os.makedirs(backup_dir, exist_ok=True)
         os.makedirs(self.backup_root, exist_ok=True)
         for _, original_bytes, _, backup_path in self._backups:
             if original_bytes is None:
                 marker_path = Path(str(backup_path) + self.MISSING_MARKER_SUFFIX)
-                os.makedirs(marker_path.parent, exist_ok=True)
-                marker_path.write_bytes(b"")
+                atomic_write_bytes(marker_path, b"")
             else:
-                os.makedirs(backup_path.parent, exist_ok=True)
-                backup_path.write_bytes(original_bytes)
+                atomic_write_bytes(backup_path, original_bytes)
 
     def check_optimistic_locking(self) -> tuple[bool, Optional[Path]]:
         """Verifies that none of the registered files have changed since they were read."""
@@ -94,12 +98,9 @@ class FileTransaction:
                 if content is None:
                     target_path.unlink(missing_ok=True)
                 elif isinstance(content, bytes):
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    target_path.write_bytes(content)
+                    atomic_write_bytes(target_path, content)
                 else:
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(target_path, "w", encoding="utf-8", newline="") as f:
-                        f.write(content)
+                    atomic_write_text(target_path, content, encoding="utf-8", newline="")
                 written.append(target_path)
         except Exception as e:
             # Rollback written ones and propagate error
@@ -120,7 +121,7 @@ class FileTransaction:
                     pass
             else:
                 try:
-                    target_path.write_bytes(original_bytes)
+                    atomic_write_bytes(target_path, original_bytes)
                 except Exception:
                     # Fallback to backup files if memory write fails
                     self._restore_from_backup_file(backup_path, target_path)
@@ -135,7 +136,7 @@ class FileTransaction:
             if backup_path_norm.exists() and backup_root_norm in backup_path_norm.parents:
                 # Double check to prevent traversal
                 if ".." not in str(target_path_norm) and target_path_norm.is_absolute():
-                    target_path_norm.write_bytes(backup_path_norm.read_bytes())  # NOSONAR
+                    atomic_write_bytes(target_path_norm, backup_path_norm.read_bytes())  # NOSONAR
         except Exception:
             pass
 
@@ -323,14 +324,13 @@ class FileTransaction:
                 return
 
             if not target_path_norm.exists():
-                target_path_norm.parent.mkdir(parents=True, exist_ok=True)  # NOSONAR
-                target_path_norm.write_bytes(bak_path_norm.read_bytes())  # NOSONAR
+                atomic_write_bytes(target_path_norm, bak_path_norm.read_bytes())  # NOSONAR
                 return
 
             bak_mtime = bak_path_norm.stat().st_mtime
             target_mtime = target_path_norm.stat().st_mtime
             if target_mtime <= bak_mtime + 2:
-                target_path_norm.write_bytes(bak_path_norm.read_bytes())  # NOSONAR
+                atomic_write_bytes(target_path_norm, bak_path_norm.read_bytes())  # NOSONAR
         except Exception as e:
             print(
                 f"[PATCHITRIGHT] Warning: Startup recovery failed for '{target_path.name}': {e}",
