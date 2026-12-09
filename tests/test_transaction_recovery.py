@@ -500,10 +500,17 @@ def test_delayed_writers_and_self_mod(tmp_path, monkeypatch):
     monkeypatch.setenv("PATCHITRIGHT_COMMIT_DELAY", "0.01")
     f = tmp_path / "delayed.txt"
 
+    def _wait_for_text(path: Path, expected: str, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists() and path.read_text() == expected:
+                return
+            time.sleep(0.02)
+        assert path.read_text() == expected
+
     # 1. _write_file_with_delay
     _write_file_with_delay(f, "delayed content", delay=0.01)
-    time.sleep(0.08)
-    assert f.read_text() == "delayed content"
+    _wait_for_text(f, "delayed content")
 
     # 2. _write_patched_file for self-mod vs external
     from patchitright_mcp import __file__ as pkg_file
@@ -511,8 +518,7 @@ def test_delayed_writers_and_self_mod(tmp_path, monkeypatch):
     self_file = pkg_dir / "scratch_self.py"
     try:
         _write_patched_file(self_file, "# self mod test")
-        time.sleep(0.08)
-        assert self_file.read_text() == "# self mod test"
+        _wait_for_text(self_file, "# self mod test")
     finally:
         self_file.unlink(missing_ok=True)
 
@@ -521,8 +527,7 @@ def test_delayed_writers_and_self_mod(tmp_path, monkeypatch):
     tx.register_file(f)
     tx.write_backups()
     _commit_transaction_with_delay(tx, {f: "committed delayed"}, delay=0.01)
-    time.sleep(0.08)
-    assert f.read_text() == "committed delayed"
+    _wait_for_text(f, "committed delayed")
 
     # 4. _commit_or_defer_transaction on self_mod
     tx2 = FileTransaction(tmp_path)
@@ -530,8 +535,7 @@ def test_delayed_writers_and_self_mod(tmp_path, monkeypatch):
     tx2.write_backups()
     err = _commit_or_defer_transaction(tx2, {self_file: "# self mod defer"})
     assert err is None
-    time.sleep(0.08)
-    assert self_file.read_text() == "# self mod defer"
+    _wait_for_text(self_file, "# self mod defer")
     self_file.unlink(missing_ok=True)
 
 
