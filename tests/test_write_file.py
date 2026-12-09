@@ -314,3 +314,103 @@ def test_write_file_source_symbol_extraction(temp_workspace):
     assert (temp_workspace / "beta_only.py").read_text(encoding="utf-8") == "def beta(v):\n    return v * 2\n"
     assert "def beta" not in src.read_text(encoding="utf-8")
     assert "def alpha():" in src.read_text(encoding="utf-8")
+
+
+def test_resolve_source_slice_decoupled_metadata_and_no_eager_validation(temp_workspace):
+    """resolve_source_slice returns slice metadata without invoking ValidationService."""
+    from unittest.mock import patch
+    from patchitright_mcp.source_resolver import resolve_source_slice
+    from patchitright_mcp.validators import ValidationService
+    from patchitright_mcp.workspace import Workspace
+
+    src = temp_workspace / "mod.py"
+    raw = b"def alpha():\n    return 1\n\ndef beta(v):\n    return v * 2\n"
+    src.write_bytes(raw)
+    ws = Workspace(temp_workspace)
+
+    with (
+        patch.object(ValidationService, "validate_file", side_effect=AssertionError("must not validate")) as m_val,
+        patch.object(ValidationService, "lint_file", side_effect=AssertionError("must not lint")) as m_lint,
+    ):
+        # 1. Line-range cut_source slice
+        res_range, err_range = resolve_source_slice(
+            workspace=ws,
+            cwd=temp_workspace,
+            source_file="mod.py",
+            source_start_line=4,
+            source_end_line=5,
+            source_start_anchor="def beta",
+            source_end_anchor="return v * 2",
+            cut_source=True,
+        )
+        assert err_range is None
+        assert res_range is not None
+        assert res_range.source_modified_content is None
+        assert res_range.source_action == "patch"
+        assert res_range.content == "def beta(v):\n    return v * 2"
+        assert res_range.start_line == 4
+        assert res_range.end_line == 5
+        assert res_range.start_anchor == "def beta"
+        assert res_range.end_anchor == "return v * 2"
+        assert res_range.original_bytes == raw
+
+        # 2. Symbol-based cut_source slice
+        res_sym, err_sym = resolve_source_slice(
+            workspace=ws,
+            cwd=temp_workspace,
+            source_file="mod.py",
+            source_symbol="beta",
+            cut_source=True,
+        )
+        assert err_sym is None
+        assert res_sym is not None
+        assert res_sym.source_modified_content is None
+        assert res_sym.source_action == "patch"
+        assert res_sym.content == "def beta(v):\n    return v * 2"
+        assert res_sym.start_line == 4
+        assert res_sym.end_line == 5
+        assert res_sym.start_anchor is None
+        assert res_sym.end_anchor is None
+        assert res_sym.original_bytes == raw
+
+        m_val.assert_not_called()
+        m_lint.assert_not_called()
+
+
+@pytest.mark.parametrize("entrypoint", ["write_file", "patch_file"])
+def test_standalone_cut_source_syntax_error_parity(temp_workspace, entrypoint):
+    """Standalone cut_source syntax failures preserve 'Syntax Error in source_file ... after cut_source' with zero disk writes."""
+    from patchitright_mcp.patch_file import patch_file
+
+    src = temp_workspace / "broken_cut.py"
+    original = "def alpha():\n    return 1\n"
+    src.write_text(original, encoding="utf-8")
+    target = temp_workspace / "dest.txt"
+
+    if entrypoint == "write_file":
+        res = write_file(
+            target_file="dest.txt",
+            source_file="broken_cut.py",
+            source_start_line=1,
+            source_end_line=1,
+            cut_source=True,
+        )
+    else:
+        target.write_text("# placeholder\n", encoding="utf-8")
+        res = patch_file(
+            target_file="dest.txt",
+            search_content="# placeholder",
+            source_file="broken_cut.py",
+            source_start_line=1,
+            source_end_line=1,
+            cut_source=True,
+        )
+
+    assert "error" in res
+    assert "Syntax Error in source_file" in res["error"]
+    assert "after cut_source" in res["error"]
+    assert src.read_text(encoding="utf-8") == original
+    if entrypoint == "write_file":
+        assert not target.exists()
+    else:
+        assert target.read_text(encoding="utf-8") == "# placeholder\n"
