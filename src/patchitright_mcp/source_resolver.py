@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from .line_matcher import _resolve_ast_boundaries
+from .transaction import read_file_snapshot
 from .validators import SyntaxValidationError, ValidationService
 from .workspace import Workspace
 
@@ -22,6 +23,7 @@ class ResolvedSource:
     original_content: Union[str, bytes]
     is_sliced: bool
     is_binary: bool
+    original_bytes: Optional[bytes] = None
     source_modified_content: Optional[str] = None
     source_action: Optional[str] = None
     warnings: list[str] = field(default_factory=list)
@@ -42,6 +44,7 @@ def resolve_source_slice(
     allow_binary: bool = False,
     storage_path: Optional[str] = None,
     bypass_validation: bool = False,
+    raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[Optional[ResolvedSource], Optional[dict]]:
     """Load source_file and optionally extract a guarded line range or AST symbol slice."""
     norm_source = os.path.normpath(source_file)
@@ -88,40 +91,34 @@ def resolve_source_slice(
             )
         }
 
-    try:
-        with open(source_path, "rb") as f:
-            raw_bytes = f.read()
-    except Exception as err:
-        return None, {"error": f"Failed to read source_file '{norm_source}': {err}"}
+    snapshot, read_err = read_file_snapshot(
+        source_path,
+        allow_binary=(allow_binary and not is_sliced),
+        raw_bytes_cache=raw_bytes_cache,
+    )
+    if read_err:
+        return None, {"error": f"Failed to read source_file '{norm_source}': {read_err['error']}"}
+    assert snapshot is not None
+    if not snapshot.exists:
+        return None, {"error": f"Source file not found at {source_path}.", "target_file": norm_source}
 
-    is_binary_raw = False
-    decoded_text: Optional[str] = None
-    if b"\x00" in raw_bytes:
-        is_binary_raw = True
-    else:
-        try:
-            decoded_text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            if allow_binary and not is_sliced:
-                is_binary_raw = True
-            else:
-                decoded_text = raw_bytes.decode("utf-8", errors="replace")
-
-    if is_binary_raw:
+    if snapshot.is_binary:
         if not allow_binary or is_sliced or cut_source:
             return None, {"error": f"Error: Cannot read or slice binary source_file '{norm_source}' as text."}
         return ResolvedSource(
             source_file=norm_source,
             source_path=source_path,
-            content=raw_bytes,
-            original_content=raw_bytes,
+            content=snapshot.content,
+            original_content=snapshot.content,
             is_sliced=False,
             is_binary=True,
+            original_bytes=snapshot.raw_bytes,
             source_modified_content=None,
             source_action="delete" if delete_source else None,
         ), None
 
-    assert decoded_text is not None
+    assert isinstance(snapshot.content, str)
+    decoded_text = snapshot.content
     is_crlf = "\r\n" in decoded_text
     norm_text = decoded_text.replace("\r\n", "\n").replace("\r", "")
 
@@ -133,6 +130,7 @@ def resolve_source_slice(
             original_content=decoded_text,
             is_sliced=False,
             is_binary=False,
+            original_bytes=snapshot.raw_bytes,
             source_modified_content=None,
             source_action="delete" if delete_source else None,
         ), None
@@ -223,6 +221,7 @@ def resolve_source_slice(
         original_content=decoded_text,
         is_sliced=True,
         is_binary=False,
+        original_bytes=snapshot.raw_bytes,
         source_modified_content=source_modified_content,
         source_action="patch" if cut_source else None,
         warnings=source_warnings,

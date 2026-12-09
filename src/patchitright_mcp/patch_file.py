@@ -21,7 +21,7 @@ from .self_mod_safety import (
     trigger_jcodemunch_sync,
 )
 from .source_resolver import ResolvedSource, resolve_source_slice
-from .transaction import FileTransaction
+from .transaction import FileTransaction, read_file_snapshot
 from .tx_executor import (
     execute_file_plan,
     generate_diff,
@@ -108,37 +108,28 @@ def _check_path_filters(
     return None
 
 
-def _read_existing_content(target_path: Path) -> Union[str, bytes]:
-    """Read an existing file as UTF-8 text when valid and non-binary, else raw bytes."""
-    with open(target_path, "rb") as f:
-        raw = f.read()
-    if b"\x00" in raw:
-        return raw
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw
-
-
 def _read_file_and_check_filters(
     target_path: Path,
     cwd: Path,
     folder_filter: Optional[str],
     file_filter: Optional[str],
-) -> tuple[str, bool, Optional[dict]]:
-    """Verify filters and read original file text content."""
+    raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+) -> tuple[str, bool, Optional[bytes], Optional[dict]]:
+    """Verify filters and read original file text content + raw byte snapshot."""
     filter_err = _check_path_filters(target_path, cwd, folder_filter, file_filter)
     if filter_err:
-        return "", False, filter_err
+        return "", False, None, filter_err
 
-    if not target_path.exists():
-        return "", False, None
-
-    try:
-        with open(target_path, "r", encoding="utf-8", newline="", errors="replace") as f:
-            return f.read(), True, None
-    except Exception as e:
-        return "", True, {"error": f"Failed to read file: {e}"}
+    snapshot, read_err = read_file_snapshot(
+        target_path,
+        allow_binary=False,
+        raw_bytes_cache=raw_bytes_cache,
+    )
+    if read_err:
+        return "", True, None, read_err
+    assert snapshot is not None
+    assert isinstance(snapshot.content, str)
+    return snapshot.content, snapshot.exists, snapshot.raw_bytes, None
 
 
 def _resolve_target_glob(pattern: str, workspace: Workspace, cwd: Path) -> tuple[list[str], Optional[dict]]:
@@ -191,6 +182,7 @@ def _resolve_and_record_source(
     bypass_validation: bool,
     allow_binary: bool,
     source_mutations: dict[Path, ResolvedSource],
+    raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[Optional[ResolvedSource], Optional[dict]]:
     """Resolve a source_file slice and track delete_source/cut_source mutations cleanly."""
     resolved, err = resolve_source_slice(
@@ -207,6 +199,7 @@ def _resolve_and_record_source(
         allow_binary=allow_binary,
         storage_path=storage_path,
         bypass_validation=bypass_validation,
+        raw_bytes_cache=raw_bytes_cache,
     )
     if err:
         return None, _create_error_response(err, target_file=err.get("target_file", params.get("source_file")))
@@ -237,6 +230,7 @@ def _prepare_patch_item_sources(
     bypass_validation: bool,
     source_mutations: dict[Path, ResolvedSource],
     resolve_top_source: bool = True,
+    raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[dict[str, Any], Optional[dict]]:
     """Resolve source_file payloads on a patch operation and any nested replacements[] entries."""
     prepared = dict(item)
@@ -260,6 +254,7 @@ def _prepare_patch_item_sources(
             bypass_validation=bypass_validation,
             allow_binary=False,
             source_mutations=source_mutations,
+            raw_bytes_cache=raw_bytes_cache,
         )
         if err:
             return prepared, err
@@ -289,6 +284,7 @@ def _prepare_patch_item_sources(
                 bypass_validation=bypass_validation,
                 allow_binary=False,
                 source_mutations=source_mutations,
+                raw_bytes_cache=raw_bytes_cache,
             )
             if err:
                 return prepared, _create_error_response(err, replacement_index=idx)
@@ -313,13 +309,22 @@ def _execute_write_item(
     storage_path: Optional[str],
     bypass_validation: bool,
     source_mutations: dict[Path, ResolvedSource],
+    raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict]]:
     """Prepare a single create/overwrite operation from code_content or source_file."""
     filter_err = _check_path_filters(target_path, cwd, item.get("folder_filter"), item.get("file_filter"))
     if filter_err:
         return None, _create_error_response(filter_err, target_file=target_file)
 
-    file_exists = target_path.exists()
+    snapshot, read_err = read_file_snapshot(
+        target_path,
+        allow_binary=True,
+        raw_bytes_cache=raw_bytes_cache,
+    )
+    if read_err:
+        return None, _create_error_response(f"Failed to read existing file: {read_err['error']}", target_file=target_file)
+    assert snapshot is not None
+    file_exists = snapshot.exists
     allow_overwrite = bool(item.get("allow_overwrite", item.get("overwrite", False)))
     if file_exists and not allow_overwrite:
         return None, _create_error_response(
@@ -327,12 +332,8 @@ def _execute_write_item(
             target_file=target_file,
         )
 
-    original_content: Union[str, bytes] = ""
-    if file_exists:
-        try:
-            original_content = _read_existing_content(target_path)
-        except Exception as e:
-            return None, _create_error_response(f"Failed to read existing file: {e}", target_file=target_file)
+    original_content: Union[str, bytes] = snapshot.content if file_exists else ""
+    original_bytes: Optional[bytes] = snapshot.raw_bytes
 
     code_content = item.get("code_content")
     if code_content is None:
@@ -361,6 +362,7 @@ def _execute_write_item(
             bypass_validation=bypass_validation,
             allow_binary=not has_transforms,
             source_mutations=source_mutations,
+            raw_bytes_cache=raw_bytes_cache,
         )
         if err:
             return None, err
@@ -393,6 +395,7 @@ def _execute_write_item(
             bypass_validation=bypass_validation,
             source_mutations=source_mutations,
             resolve_top_source=False,
+            raw_bytes_cache=raw_bytes_cache,
         )
         if prep_err:
             return None, prep_err
@@ -436,6 +439,7 @@ def _execute_write_item(
         "target_path": target_path,
         "patched_content": final_content,
         "file_content": original_content,
+        "original_bytes": original_bytes,
         "file_exists": file_exists,
         "action": "overwrite" if file_exists else "create",
         "is_binary": is_binary,
@@ -451,6 +455,7 @@ def _execute_delete_item(
     target_path: Path,
     target_file: str,
     cwd: Path,
+    raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict]]:
     """Prepare a transactional file deletion item."""
     filter_err = _check_path_filters(target_path, cwd, item.get("folder_filter"), item.get("file_filter"))
@@ -462,19 +467,28 @@ def _execute_delete_item(
     if target_path.is_dir():
         return None, _create_error_response(f"Error: Target path '{target_file}' is a directory, not a file.", target_file=target_file)
 
-    try:
-        original_content = _read_existing_content(target_path)
-    except Exception as e:
-        return None, _create_error_response(f"Failed to read target file before delete: {e}", target_file=target_file)
+    snapshot, read_err = read_file_snapshot(
+        target_path,
+        allow_binary=True,
+        raw_bytes_cache=raw_bytes_cache,
+    )
+    if read_err:
+        return None, _create_error_response(
+            f"Failed to read target file before delete: {read_err['error']}",
+            target_file=target_file,
+        )
+    assert snapshot is not None
+    original_content = snapshot.content
 
     return {
         "target_file": target_file,
         "target_path": target_path,
         "patched_content": None,
         "file_content": original_content,
+        "original_bytes": snapshot.raw_bytes,
         "file_exists": True,
         "action": "delete",
-        "is_binary": isinstance(original_content, bytes),
+        "is_binary": snapshot.is_binary,
         "occurrences": 1,
         "warnings": [],
         "suggestion": "",
@@ -497,7 +511,7 @@ def _append_source_mutations(
                 f"Error: Source file '{resolved.source_file}' cannot also be a target_file when cut_source or delete_source is enabled.",
                 target_file=resolved.source_file,
             )
-        transaction.register_file(source_path)
+        transaction.register_file(source_path, original_bytes=resolved.original_bytes)
         original_contents[str(source_path)] = resolved.original_content
         original_contents[resolved.source_file] = resolved.original_content
         if resolved.source_action == "delete":
@@ -693,6 +707,7 @@ def patch_file(  # noqa: C901 # NOSONAR
     modifications: dict[Path, Optional[Union[str, bytes]]] = {}
     original_contents: dict[str, Union[str, bytes]] = {}
     source_mutations: dict[Path, ResolvedSource] = {}
+    raw_bytes_cache: dict[str, Optional[bytes]] = {}
 
     for file_idx, (item, target_path) in enumerate(zip(file_items, resolved_paths)):
         tf = item["target_file"]
@@ -708,6 +723,7 @@ def patch_file(  # noqa: C901 # NOSONAR
                 storage_path=storage_path,
                 bypass_validation=bypass_validation,
                 source_mutations=source_mutations,
+                raw_bytes_cache=raw_bytes_cache,
             )
             if err:
                 if multi_file_mode:
@@ -721,7 +737,7 @@ def patch_file(  # noqa: C901 # NOSONAR
             continue
 
         if action == "delete":
-            pf, err = _execute_delete_item(item, target_path, tf, cwd)
+            pf, err = _execute_delete_item(item, target_path, tf, cwd, raw_bytes_cache=raw_bytes_cache)
             if err:
                 if multi_file_mode:
                     return _create_error_response(err, file_index=file_idx)
@@ -735,7 +751,9 @@ def patch_file(  # noqa: C901 # NOSONAR
 
         folder_filter = item.get("folder_filter")
         file_filter = item.get("file_filter")
-        file_content, file_exists, filter_err = _read_file_and_check_filters(target_path, cwd, folder_filter, file_filter)
+        file_content, file_exists, original_bytes, filter_err = _read_file_and_check_filters(
+            target_path, cwd, folder_filter, file_filter, raw_bytes_cache=raw_bytes_cache
+        )
         if filter_err:
             if multi_file_mode:
                 return _create_error_response(filter_err, target_file=tf, file_index=file_idx)
@@ -761,6 +779,7 @@ def patch_file(  # noqa: C901 # NOSONAR
             bypass_validation=bypass_validation,
             source_mutations=source_mutations,
             resolve_top_source=True,
+            raw_bytes_cache=raw_bytes_cache,
         )
         if prep_err:
             if multi_file_mode:
@@ -803,6 +822,7 @@ def patch_file(  # noqa: C901 # NOSONAR
             "target_path": target_path,
             "patched_content": patched_content,
             "file_content": file_content,
+            "original_bytes": original_bytes,
             "file_exists": file_exists,
             "action": "patch",
             "is_binary": False,
@@ -821,7 +841,7 @@ def patch_file(  # noqa: C901 # NOSONAR
     workspace_root = resolve_transaction_root(cwd)
     transaction = FileTransaction(workspace_root)
     for pf in processed_files:
-        transaction.register_file(pf["target_path"])
+        transaction.register_file(pf["target_path"], original_bytes=pf["original_bytes"])
 
     src_conflict = _append_source_mutations(
         source_mutations=source_mutations,
@@ -921,6 +941,7 @@ def write_file(
     }
 
     source_mutations: dict[Path, ResolvedSource] = {}
+    raw_bytes_cache: dict[str, Optional[bytes]] = {}
     pf, err = _execute_write_item(
         item=item,
         target_path=target_path,
@@ -930,13 +951,14 @@ def write_file(
         storage_path=storage_path,
         bypass_validation=bypass_validation,
         source_mutations=source_mutations,
+        raw_bytes_cache=raw_bytes_cache,
     )
     if err:
         return err
     assert pf is not None
 
     transaction = FileTransaction(resolve_transaction_root(cwd))
-    transaction.register_file(target_path)
+    transaction.register_file(target_path, original_bytes=pf["original_bytes"])
 
     original_contents: dict[str, Union[str, bytes]] = {
         str(target_path): pf["file_content"],
