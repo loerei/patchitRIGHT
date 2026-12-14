@@ -1,14 +1,94 @@
+import errno
 import os
 import shutil
 import hashlib
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Mapping, Optional, Union
 
 from .fs_atomic import atomic_write_bytes, atomic_write_text
 
 _UNSET = object()
+_UNWRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
+def resolve_fallback_backup_dir(
+    *,
+    platform_name: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    home_dir: Optional[Path] = None,
+) -> Path:
+    """Resolve the OS-standard per-user fallback directory for transaction backups."""
+    active_env = os.environ if env is None else env
+    raw_override = active_env.get("PATCHITRIGHT_BACKUP_DIR", "").strip()
+    if raw_override:
+        return Path(raw_override).expanduser().resolve()
+
+    plat = sys.platform if platform_name is None else platform_name
+    home = Path.home() if home_dir is None else home_dir
+
+    if plat == "win32":
+        local_app_data = active_env.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app_data) if local_app_data else (home / "AppData" / "Local")
+        return base / "patchitright" / "tx_backups"
+    if plat == "darwin":
+        return home / "Library" / "Application Support" / "patchitright" / "tx_backups"
+
+    xdg_state = active_env.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state) if xdg_state else (home / ".local" / "state")
+    return base / "patchitright" / "tx_backups"
+
+
+def _is_permission_or_readonly_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if exc.errno in _UNWRITABLE_ERRNOS:
+        return True
+    if getattr(exc, "winerror", None) in (5, 19):  # ACCESS_DENIED, WRITE_PROTECT
+        return True
+    return False
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _parse_tx_dir_pid(dir_name: str) -> Optional[int]:
+    if not dir_name.startswith("tx-"):
+        return None
+    parts = dir_name.split("-", 2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        return None
+    return int(parts[1])
 
 
 @dataclass(frozen=True)
@@ -69,7 +149,9 @@ class FileTransaction:
 
     def __init__(self, workspace_root: Path):
         self.workspace_root = workspace_root.resolve()
-        self.backup_root = self.workspace_root / self.BACKUP_DIR / "backups"
+        self.backup_base_dir = self.workspace_root / self.BACKUP_DIR
+        self.backup_root = self.backup_base_dir / "backups"
+        self._using_fallback: bool = False
         self._backups = []  # List of tuples: (target_path, original_bytes, original_hash, backup_path)
         self.last_rollback_succeeded: bool = False
 
@@ -105,9 +187,20 @@ class FileTransaction:
 
         return original_content
 
+    def _get_absolute_backup_path(self, target_path: Path) -> Path:
+        parts = list(target_path.parts)
+        if parts and parts[0].endswith((":\\", ":/", ":")):
+            drive = parts[0][0]
+            parts[0] = drive
+        elif parts and (parts[0] == "/" or parts[0] == "\\"):
+            parts = parts[1:]
+        return self.backup_root / "absolute" / Path(*parts)
+
     def _get_backup_path(self, target_path: Path) -> Path:
         """Resolve a safe, collision-free backup path inside .patchitRIGHT/backups/."""
         target_abs = target_path.resolve()
+        if self._using_fallback:
+            return self._get_absolute_backup_path(target_abs)
         try:
             target_norm = Path(os.path.normcase(str(target_abs)))
             base_norm = Path(os.path.normcase(str(self.workspace_root)))
@@ -116,27 +209,44 @@ class FileTransaction:
             rel_parts = target_abs.parts[len(self.workspace_root.parts):]
             return self.backup_root / "relative" / Path(*rel_parts)
         except ValueError:
-            parts = list(target_path.parts)
-            if parts and parts[0].endswith((":\\", ":/", ":")):
-                drive = parts[0][0]
-                parts[0] = drive
-            elif parts and (parts[0] == "/" or parts[0] == "\\"):
-                parts = parts[1:]
-            return self.backup_root / "absolute" / Path(*parts)
+            return self._get_absolute_backup_path(target_path)
+
+    def _activate_fallback_backup_store(self) -> None:
+        """Switch backup storage to a per-transaction dir under the OS user state directory."""
+        fallback_parent = resolve_fallback_backup_dir()
+        tx_dir = fallback_parent / f"tx-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._using_fallback = True
+        self.backup_base_dir = tx_dir
+        self.backup_root = tx_dir / "backups"
+        self._backups = [
+            (target_abs, original_bytes, original_hash, self._get_absolute_backup_path(target_abs))
+            for target_abs, original_bytes, original_hash, _ in self._backups
+        ]
+        if os.name != "nt":
+            os.makedirs(self.backup_base_dir, mode=0o700, exist_ok=True)
+        else:
+            os.makedirs(self.backup_base_dir, exist_ok=True)
+        os.makedirs(self.backup_root, exist_ok=True)
 
     def write_backups(self) -> None:
         """Writes backup files to disk (prepared phase)."""
-        backup_dir = self.workspace_root / self.BACKUP_DIR
+        backup_dir = self.backup_base_dir
         if backup_dir.is_file():
             try:
                 backup_dir.unlink()
             except Exception:
                 pass
-        if os.name != "nt":
-            os.makedirs(backup_dir, mode=0o700, exist_ok=True)
-        else:
-            os.makedirs(backup_dir, exist_ok=True)
-        os.makedirs(self.backup_root, exist_ok=True)
+        try:
+            if os.name != "nt":
+                os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+            else:
+                os.makedirs(backup_dir, exist_ok=True)
+            os.makedirs(self.backup_root, exist_ok=True)
+        except OSError as exc:
+            if not self._using_fallback and _is_permission_or_readonly_error(exc):
+                self._activate_fallback_backup_store()
+            else:
+                raise
         for _, original_bytes, _, backup_path in self._backups:
             if original_bytes is None:
                 marker_path = Path(str(backup_path) + self.MISSING_MARKER_SUFFIX)
@@ -232,7 +342,7 @@ class FileTransaction:
 
     def cleanup(self) -> None:
         """Deletes the hidden backup directory structure completely."""
-        shutil.rmtree(self.workspace_root / self.BACKUP_DIR, ignore_errors=True)
+        shutil.rmtree(self.backup_base_dir, ignore_errors=True)
 
     @staticmethod
     def _is_within_root(path: Path, root: Path) -> bool:
@@ -246,7 +356,12 @@ class FileTransaction:
 
     @classmethod
     def run_startup_recovery(cls, workspace_root: Path) -> None:
-        """Scan for dirty backups in .patchitRIGHT/backups and restore them safely."""
+        """Scan for dirty backups in workspace .patchitRIGHT/backups and fallback store."""
+        cls._recover_workspace_backup_dir(workspace_root)
+        cls._recover_fallback_backup_store()
+
+    @classmethod
+    def _recover_workspace_backup_dir(cls, workspace_root: Path) -> None:
         try:
             workspace_root = workspace_root.resolve()
             backup_root = workspace_root / cls.BACKUP_DIR / "backups"
@@ -272,6 +387,30 @@ class FileTransaction:
             shutil.rmtree(workspace_root / cls.BACKUP_DIR, ignore_errors=True)
         except Exception:
             pass
+
+    @classmethod
+    def _recover_fallback_backup_store(cls) -> None:
+        try:
+            fallback_root = resolve_fallback_backup_dir()
+            if not fallback_root.exists() or not fallback_root.is_dir():
+                return
+            entries = list(fallback_root.iterdir())
+        except OSError:
+            return
+
+        for tx_dir in entries:
+            try:
+                if not tx_dir.is_dir() or tx_dir.is_symlink():
+                    continue
+                pid = _parse_tx_dir_pid(tx_dir.name)
+                if pid is None or _is_pid_alive(pid):
+                    continue
+                abs_root = tx_dir / "backups" / "absolute"
+                if abs_root.exists():
+                    cls._recover_absolute_backups(abs_root)
+                shutil.rmtree(tx_dir, ignore_errors=True)
+            except Exception:
+                pass
 
     @classmethod
     def _recover_root_backups(

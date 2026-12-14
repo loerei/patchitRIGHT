@@ -936,3 +936,123 @@ def test_commit_transaction_with_delay_failure_diagnostics_and_cleanup(tmp_path,
     cap3 = capsys.readouterr()
     assert cap3.out == ""
     assert "[PATCHITRIGHT] Warning: Failed to start deferred transaction commit thread" in cap3.err
+
+
+def test_resolve_fallback_backup_dir_platforms_and_override(tmp_path):
+    """resolve_fallback_backup_dir respects PATCHITRIGHT_BACKUP_DIR and OS-standard state dirs."""
+    from patchitright_mcp.transaction import resolve_fallback_backup_dir
+
+    custom = tmp_path / "custom_backups"
+    assert (
+        resolve_fallback_backup_dir(env={"PATCHITRIGHT_BACKUP_DIR": str(custom)})
+        == custom.resolve()
+    )
+
+    home = tmp_path / "home"
+    assert resolve_fallback_backup_dir(
+        platform_name="win32",
+        env={"LOCALAPPDATA": str(tmp_path / "LocalAppData")},
+        home_dir=home,
+    ) == (tmp_path / "LocalAppData" / "patchitright" / "tx_backups")
+    assert resolve_fallback_backup_dir(
+        platform_name="win32",
+        env={},
+        home_dir=home,
+    ) == (home / "AppData" / "Local" / "patchitright" / "tx_backups")
+    assert resolve_fallback_backup_dir(
+        platform_name="darwin",
+        env={},
+        home_dir=home,
+    ) == (home / "Library" / "Application Support" / "patchitright" / "tx_backups")
+    assert resolve_fallback_backup_dir(
+        platform_name="linux",
+        env={"XDG_STATE_HOME": str(tmp_path / "xdg")},
+        home_dir=home,
+    ) == (tmp_path / "xdg" / "patchitright" / "tx_backups")
+    assert resolve_fallback_backup_dir(
+        platform_name="linux",
+        env={},
+        home_dir=home,
+    ) == (home / ".local" / "state" / "patchitright" / "tx_backups")
+
+
+def test_write_backups_falls_back_on_unwritable_workspace_and_cleans_up(tmp_path, monkeypatch):
+    """When workspace_root/.patchitRIGHT raises PermissionError, FileTransaction uses fallback store and cleans up."""
+    from patchitright_mcp.patch_file import patch_file, write_file
+
+    readonly_ws = tmp_path / "readonly_ws"
+    readonly_ws.mkdir()
+    fallback_dir = tmp_path / "fallback_tx_backups"
+    target_dir = tmp_path / "writable_project"
+    target_dir.mkdir()
+    target_patch = target_dir / "app.py"
+    target_patch.write_text("value = 1\n", encoding="utf-8")
+    target_write = target_dir / "created.py"
+
+    monkeypatch.setenv("PATCHITRIGHT_BACKUP_DIR", str(fallback_dir))
+    monkeypatch.chdir(readonly_ws)
+
+    real_makedirs = os.makedirs
+    blocked_dir = os.path.normcase(str((readonly_ws / FileTransaction.BACKUP_DIR).resolve()))
+
+    def _guarded_makedirs(name, mode=0o777, exist_ok=False):
+        if os.path.normcase(str(Path(name).resolve())) == blocked_dir:
+            raise PermissionError(13, "Access is denied", str(name))
+        return real_makedirs(name, mode=mode, exist_ok=exist_ok)
+
+    monkeypatch.setattr(os, "makedirs", _guarded_makedirs)
+
+    res_patch = patch_file(
+        target_file=str(target_patch),
+        search_content="value = 1",
+        replace_content="value = 2",
+    )
+    assert res_patch.get("success") is True, res_patch
+    assert target_patch.read_text(encoding="utf-8") == "value = 2\n"
+
+    res_write = write_file(
+        target_file=str(target_write),
+        code_content="created = True\n",
+        allow_overwrite=True,
+    )
+    assert res_write.get("success") is True, res_write
+    assert target_write.read_text(encoding="utf-8") == "created = True\n"
+
+    assert not (readonly_ws / FileTransaction.BACKUP_DIR).exists()
+    leftover = list(fallback_dir.iterdir()) if fallback_dir.exists() else []
+    assert leftover == []
+
+
+def test_startup_recovery_recovers_dead_pid_fallback_and_skips_live_pid(tmp_path, monkeypatch):
+    """Startup recovery restores dead-PID fallback tx dirs and skips active sibling PID tx dirs."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fallback_dir = tmp_path / "fallback_tx_backups"
+    monkeypatch.setenv("PATCHITRIGHT_BACKUP_DIR", str(fallback_dir))
+
+    dead_target = tmp_path / "dead_victim.txt"
+    dead_target.write_text("corrupted\n", encoding="utf-8")
+    live_target = tmp_path / "live_inflight.txt"
+    live_target.write_text("in-flight\n", encoding="utf-8")
+
+    def _seed_tx(dir_name: str, target: Path, backup_text: str) -> Path:
+        tx_dir = fallback_dir / dir_name
+        parts = list(target.resolve().parts)
+        if parts and parts[0].endswith((":\\", ":/", ":")):
+            parts[0] = parts[0][0]
+        elif parts and parts[0] in ("/", "\\"):
+            parts = parts[1:]
+        bak_path = tx_dir / "backups" / "absolute" / Path(*parts)
+        bak_path.parent.mkdir(parents=True, exist_ok=True)
+        bak_path.write_text(backup_text, encoding="utf-8")
+        return tx_dir
+
+    dead_tx = _seed_tx("tx-99999999-deadbeef", dead_target, "restored original\n")
+    live_tx = _seed_tx(f"tx-{os.getpid()}-livecafe", live_target, "should not overwrite\n")
+
+    FileTransaction.run_startup_recovery(ws)
+
+    assert dead_target.read_text(encoding="utf-8") == "restored original\n"
+    assert not dead_tx.exists()
+    assert live_target.read_text(encoding="utf-8") == "in-flight\n"
+    assert live_tx.exists()

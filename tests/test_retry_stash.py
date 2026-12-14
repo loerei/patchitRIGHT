@@ -9,6 +9,11 @@ import pytest
 from patchitright_mcp.retry_stash import RetryStash, merge_retry_arguments
 
 
+@pytest.fixture(autouse=True)
+def _isolate_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # Unit tests: RetryStash
 # ---------------------------------------------------------------------------
