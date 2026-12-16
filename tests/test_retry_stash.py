@@ -870,3 +870,58 @@ async def test_e2e_error_indices_for_duplicates_broadcast_collisions_and_multihu
     d_syn = json.loads(r_syn.content[0].text)
     assert "Syntax Error" in d_syn["error"]
     assert "replacement_index" not in d_syn
+
+
+def test_get_current_cancel_event_lifecycle_and_thread_isolation():
+    from patchitright_mcp.retry_stash import (
+        get_current_cancel_event,
+        is_current_op_cancelled,
+        set_current_cancel_event,
+    )
+
+    assert get_current_cancel_event() is None
+    assert is_current_op_cancelled() is False
+
+    main_ev = threading.Event()
+    worker_ev = threading.Event()
+    barrier = threading.Barrier(2, timeout=5.0)
+    worker_observed: dict[str, object] = {}
+    worker_errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            worker_observed["initial"] = get_current_cancel_event()
+            barrier.wait()
+            set_current_cancel_event(worker_ev)
+            worker_observed["bound"] = get_current_cancel_event()
+            barrier.wait()
+        except BaseException as exc:  # noqa: BLE001
+            worker_errors.append(exc)
+        finally:
+            set_current_cancel_event(None)
+            worker_observed["after_clear"] = get_current_cancel_event()
+
+    t = threading.Thread(target=_worker)
+    try:
+        set_current_cancel_event(main_ev)
+        assert get_current_cancel_event() is main_ev
+        assert is_current_op_cancelled() is False
+
+        t.start()
+        barrier.wait()
+        assert get_current_cancel_event() is main_ev
+
+        main_ev.set()
+        assert is_current_op_cancelled() is True
+        barrier.wait()
+    finally:
+        t.join(timeout=5.0)
+        set_current_cancel_event(None)
+
+    assert not t.is_alive()
+    assert not worker_errors
+    assert worker_observed["initial"] is None
+    assert worker_observed["bound"] is worker_ev
+    assert worker_observed["after_clear"] is None
+    assert get_current_cancel_event() is None
+    assert is_current_op_cancelled() is False
