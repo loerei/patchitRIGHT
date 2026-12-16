@@ -309,7 +309,7 @@ def test_patch_file_batch_replacements_net_omitted_symbols(tmp_path, monkeypatch
     f.write_text("const firstIndex = 1;\nconst lastIndex = 2;\nconsole.log(firstIndex + lastIndex);")
 
     res = patch_file(
-        target_file="batch.ts",
+        target_file=str(f),
         replacements=[
             {"search_content": "const firstIndex = 1;", "replace_content": "// firstIndex deleted"},
             {"search_content": "const lastIndex = 2;", "replace_content": "const lastIndex = 2; // lastIndex kept"}
@@ -329,7 +329,7 @@ def test_apply_last_dry_run_cache_retrieval_symbol_warnings(tmp_path, monkeypatc
     f.write_text("const firstIndex = 1;\nconsole.log(firstIndex);")
 
     dry_res = patch_file(
-        target_file="dry.ts",
+        target_file=str(f),
         search_content="const firstIndex = 1;",
         replace_content="// removed",
         dry_run=True,
@@ -372,7 +372,7 @@ def test_write_file_and_markdown_bypass(tmp_path, monkeypatch):
     # 1. write_file bypass
     f1 = tmp_path / "overwrite.ts"
     f1.write_text("const unusedVar = 100;\nconsole.log(unusedVar);")
-    res1 = write_file(target_file="overwrite.ts", code_content="// completely new content", allow_overwrite=True)
+    res1 = write_file(target_file=str(f1), code_content="// completely new content", allow_overwrite=True)
     assert res1["success"] is True
     assert "warnings" not in res1
 
@@ -380,7 +380,7 @@ def test_write_file_and_markdown_bypass(tmp_path, monkeypatch):
     f2 = tmp_path / "doc.md"
     f2.write_text("# Heading\nconst x = 1;\nconsole.log(x);")
     res2 = patch_file(
-        target_file="doc.md",
+        target_file=str(f2),
         search_content="const x = 1;",
         replace_content="// removed",
         dry_run=False

@@ -19,7 +19,7 @@ class TestClassicAutoIndent:
 
         # Agent provides 0-indent replace_content
         res = patch_file(
-            target_file="calc.py",
+            target_file=str(tmp_path / "calc.py"),
             search_content="    a = 1\n    b = 2",
             replace_content="a = 10\nb = 20",
             auto_indent=True,
@@ -47,7 +47,7 @@ class TestClassicAutoIndent:
 
         # Agent provides flat base with relative internal 4-space indent
         res = patch_file(
-            target_file="proc.py",
+            target_file=str(tmp_path / "proc.py"),
             search_content="        # old code\n        return None",
             replace_content=(
                 "if data:\n"
@@ -97,7 +97,7 @@ class TestClassicAutoIndent:
 
         # Agent searched with 4-space indent and typo, while disk is 8-space indent
         res = patch_file(
-            target_file="nested.py",
+            target_file=str(tmp_path / "nested.py"),
             search_content="    val = 'hello_worl'",
             replace_content="    val = 'new_val'",
             did_you_mean=True,
@@ -125,7 +125,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="calc.py",
+            target_file=str(tmp_path / "calc.py"),
             search_content="    totl = sum(result) * 102",
             replace_content="    total = sum(result) * 10",
             did_you_mean=True,
@@ -153,7 +153,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="batch.py",
+            target_file=str(tmp_path / "batch.py"),
             replacements=[
                 {
                     "search_content": "    x = 1",
@@ -189,7 +189,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="telemetry.py",
+            target_file=str(tmp_path / "telemetry.py"),
             replacements=[
                 {
                     "search_content": "    x = 1",
@@ -227,7 +227,7 @@ class TestClassicAutoIndent:
         test_file.write_text("print('hello')\n")
 
         res = patch_file(
-            target_file="empty.py",
+            target_file=str(tmp_path / "empty.py"),
             search_content="",
             replace_content="print('bye')",
         )
@@ -245,7 +245,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="funcs.py",
+            target_file=str(tmp_path / "funcs.py"),
             search_content="    x = 1\n    assert x == 1",
             replace_content=(
                 "    x = 1\n"
@@ -281,7 +281,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="cls.py",
+            target_file=str(tmp_path / "cls.py"),
             search_content="        return 1",
             replace_content=(
                 "        return 1\n"
@@ -310,7 +310,7 @@ class TestClassicAutoIndent:
         test_file.write_text("def f():\n    return 'old'\n")
 
         res = patch_file(
-            target_file="multiline.py",
+            target_file=str(tmp_path / "multiline.py"),
             search_content="    return 'old'",
             replace_content="    return '''line1\nline2'''",
             auto_indent=True,
@@ -333,7 +333,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="sample.js",
+            target_file=str(tmp_path / "sample.js"),
             search_content="    return 1;",
             replace_content="    return 1;\n  }\n  return 2;\n  if (false) {",
             auto_indent=True,
@@ -363,7 +363,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="range_funcs.py",
+            target_file=str(tmp_path / "range_funcs.py"),
             start_line=3,
             end_line=3,
             start_anchor="assert x == 1",
@@ -393,7 +393,7 @@ class TestClassicAutoIndent:
         )
 
         res = patch_file(
-            target_file="dym_dedent.py",
+            target_file=str(tmp_path / "dym_dedent.py"),
             search_content="    value_nam = 1",
             replace_content=(
                 "    value_name = 2\n"
@@ -424,7 +424,7 @@ class TestClassicAutoIndent:
         test_file.write_text("def greet():\n    return 'hi'\n")
 
         res = patch_file(
-            target_file="sym_multiline.py",
+            target_file=str(tmp_path / "sym_multiline.py"),
             symbol_name="greet",
             symbol_scope="body",
             replace_content="    return '''line1\nline2'''",

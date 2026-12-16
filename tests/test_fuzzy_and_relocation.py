@@ -25,7 +25,7 @@ class TestFuzzyAndRelocation:
         )
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             search_content="val = 'hello_worl'",
             replace_content="val = 'new'",
             dry_run=True
@@ -45,7 +45,7 @@ class TestFuzzyAndRelocation:
 
         # Search content 'dup' is at lines 3 and 5, but we restrict scope to lines 1-2
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             search_content="dup",
             replace_content="new",
             start_line=1,
@@ -71,7 +71,7 @@ class TestFuzzyAndRelocation:
         )
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             patch_content=patch,
             dry_run=True
         )
@@ -93,7 +93,7 @@ class TestFuzzyAndRelocation:
         )
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             search_content="val = 'hello_worl'",
             replace_content="val = 'new'",
             did_you_mean=True,
@@ -128,7 +128,7 @@ class TestFuzzyAndRelocation:
 
         # Call patch_file without did_you_mean=True (so it fails)
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             search_content="val = 'hello_worl'",
             replace_content="val = 'new'",
             did_you_mean=False,
@@ -171,7 +171,7 @@ class TestFuzzyAndRelocation:
         )
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             search_content="val = 'hello_worl'",
             replace_content="val = 'new'",
             did_you_mean=False,
@@ -200,7 +200,7 @@ class TestFuzzyAndRelocation:
         search_lines[45] = "    x_46 = 999999  # mismatch"
 
         res = patch_file(
-            target_file="big.py",
+            target_file=str(app_file),
             search_content="\n".join(search_lines),
             replace_content="    pass",
             did_you_mean=False,
@@ -224,7 +224,7 @@ class TestFuzzyAndRelocation:
         app_file.write_text("line 1\nline 2\nline 3\n")
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             search_content="nonexistent",
             replace_content="new",
             start_line=1,
@@ -244,7 +244,7 @@ class TestFuzzyAndRelocation:
 
         # Search content is at line 4, but we restrict scope to lines 1-2 (mismatch)
         res = patch_file(
-            target_file="app.py",
+            target_file=str(app_file),
             search_content="line 4",
             replace_content="modified 4",
             start_line=1,

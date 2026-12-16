@@ -249,7 +249,7 @@ def test_js_ts_validator_real(tmp_path, monkeypatch):
 
     # Patch that introduces a syntax error
     res = patch_file(
-        target_file="temp_test.ts",
+        target_file=str(f),
         search_content="const x: number = 1;",
         replace_content="const x:",
         dry_run=False

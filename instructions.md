@@ -2,23 +2,15 @@
 
 ## Path Handling
 
-`target_file` accepts both **absolute** and **relative** paths, with different security semantics:
+All path arguments (`target_file`, `path`, `target_files`, `source_file`, `target_glob`, and items inside `files[]`) **MUST be absolute paths** (drive-qualified on Windows, leading `/` on POSIX). Relative paths are rejected upfront with a concise error and a `run_id` so the caller can pass `retry_run_id` with absolute paths without resending file content.
 
-| Path type | Constraint | Use when |
-|---|---|---|
-| **Relative** | Must resolve inside the active workspace (`cwd`) | Editing files within the current project |
-| **Absolute** | No workspace constraint — any file on the system | Editing files outside the project (global configs, other repos, etc.) |
-
-The workspace constraint on relative paths protects against cross-repo drift: if the MCP process `cwd` does not match the intended repository, a relative path would silently edit the wrong file. An absolute path makes the target unambiguous, so the constraint does not apply.
+Requiring absolute paths eliminates silent cross-repo writes when the MCP server's process `cwd` does not match the active IDE workspace.
 
 ### Examples
 
 ```
-# Relative — constrained to workspace
-target_file: "src/main.py"
-
-# Absolute — no constraint, edits exactly this file
-target_file: "C:/Users/user/.gemini/GEMINI.md"
+target_file: "D:/Projects/app/src/main.py"
+target_glob: "D:/Projects/app/src/**/*.ts"
 ```
 
 ## Scope & Source-Slice Options
@@ -39,4 +31,4 @@ Use `start_line`/`end_line` or `symbol_name` to limit the search scope:
 
 ## Error: `fatal_context_mismatch`
 
-Returned when a **relative** `target_file` resolves to a path outside the active workspace. Fix: use an absolute path, or ensure the shell is `cd`-ed to the correct repository before the MCP server starts.
+Returned when a path contains parent-directory traversal (`..`). Fix: pass a canonical absolute path without `..` segments.

@@ -1,7 +1,85 @@
 import functools
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+_PATH_FIELD_NAMES: tuple[str, ...] = ("target_file", "path", "file_path", "source_file")
+
+
+def is_absolute_path(path_str: str) -> bool:
+    """Return True when path_str is a non-empty, truly absolute path."""
+    if not isinstance(path_str, str):
+        return False
+    stripped = path_str.strip()
+    if not stripped:
+        return False
+    return Path(stripped).is_absolute()
+
+
+def _has_traversal_segment(path_str: str) -> bool:
+    """Return True when path_str contains parent-directory traversal markers."""
+    return ".." in path_str or "/../" in path_str or "\\..\\" in path_str
+
+
+def format_relative_path_error(offenders: list[tuple[str, str]]) -> str:
+    """Build a concise error message for one or more relative path arguments."""
+    if len(offenders) == 1:
+        field_name, raw_val = offenders[0]
+        return f"Error: Absolute path required for '{field_name}' (got '{raw_val}'). Pass a full path."
+    max_shown = 5
+    shown = ", ".join(f"{field_name}='{raw_val}'" for field_name, raw_val in offenders[:max_shown])
+    extra = f" (+{len(offenders) - max_shown} more)" if len(offenders) > max_shown else ""
+    return f"Error: Absolute paths required ({shown}{extra}). Pass full paths."
+
+
+def find_relative_path_arguments(
+    arguments: dict[str, Any],
+    *,
+    include_patches: bool = False,
+) -> list[tuple[str, str]]:
+    """Collect (field_label, raw_value) pairs for any non-absolute path arguments."""
+    offenders: list[tuple[str, str]] = []
+
+    def _check(label: str, val: Any) -> None:
+        if isinstance(val, str) and val.strip() and not _has_traversal_segment(val) and not is_absolute_path(val):
+            offenders.append((label, val))
+
+    for key in (*_PATH_FIELD_NAMES, "target_glob"):
+        _check(key, arguments.get(key))
+
+    target_files = arguments.get("target_files")
+    if isinstance(target_files, list):
+        for idx, item in enumerate(target_files):
+            _check(f"target_files[{idx}]", item)
+
+    replacements = arguments.get("replacements")
+    if isinstance(replacements, list):
+        for idx, rep in enumerate(replacements):
+            if isinstance(rep, dict):
+                _check(f"replacements[{idx}].source_file", rep.get("source_file"))
+
+    files = arguments.get("files")
+    if isinstance(files, list):
+        for idx, entry in enumerate(files):
+            if not isinstance(entry, dict):
+                continue
+            for key in _PATH_FIELD_NAMES:
+                _check(f"files[{idx}].{key}", entry.get(key))
+            entry_reps = entry.get("replacements")
+            if isinstance(entry_reps, list):
+                for r_idx, rep in enumerate(entry_reps):
+                    if isinstance(rep, dict):
+                        _check(f"files[{idx}].replacements[{r_idx}].source_file", rep.get("source_file"))
+
+    if include_patches:
+        patches = arguments.get("patches")
+        if isinstance(patches, list):
+            for idx, patch_entry in enumerate(patches):
+                if isinstance(patch_entry, dict):
+                    for key in ("target_file", "path", "file_path"):
+                        _check(f"patches[{idx}].{key}", patch_entry.get(key))
+
+    return offenders
 
 
 @functools.lru_cache(maxsize=256)
@@ -40,32 +118,16 @@ class Workspace:
         return Path(resolved_str)
 
     def resolve_safe_path(self, target_file: str) -> Path:
-        """Resolve the target path and check context mismatch constraint for relative paths."""
+        """Resolve an absolute target path and reject relative paths or traversal sequences."""
         # Validate input to prevent path traversal vulnerability (pythonsecurity:S2083)
-        if ".." in target_file or "/../" in target_file or "\\..\\" in target_file:
+        if _has_traversal_segment(target_file):
             raise ValueError("fatal_context_mismatch")
 
-        tf_clean = target_file.replace("\\", "/") if os.sep != "\\" else target_file
-        base_dir = self.resolve_allowed_base_dir(tf_clean)
-        
-        # Resolve all symlinks and directory traversal sequences first to get the canonical path
-        resolved_path = Path(os.path.realpath(os.path.join(base_dir, tf_clean)))
+        if not is_absolute_path(target_file):
+            raise ValueError(f"absolute_path_required:{target_file}")
 
-        # Guard relative paths from escaping the active workspace
-        if not os.path.isabs(tf_clean):
-            try:
-                # Windows path case-insensitivity relative-to checks can be touchy.
-                # Use normcase to compare normalized path structures.
-                resolved_norm = Path(os.path.normcase(str(resolved_path)))
-                base_norm = Path(os.path.normcase(str(base_dir)))
-                resolved_norm.relative_to(base_norm)
-            except ValueError:
-                # Fallback checking string-based starts
-                base_str = str(base_dir) + os.sep
-                res_str = str(resolved_path)
-                if not res_str.startswith(base_str) and res_str != str(base_dir):
-                    raise ValueError("fatal_context_mismatch")
-        return resolved_path
+        tf_clean = target_file.replace("\\", "/") if os.sep != "\\" else target_file
+        return Path(os.path.realpath(tf_clean))
 
     def find_workspace_root(self, path: Path) -> Path:
         """Walk up to locate a project root using common anchor files, never escaping above self.cwd."""

@@ -23,8 +23,8 @@ class TestBatchTransactions:
         file_b.write_text("hello b\n")
 
         patches = [
-            {"target_file": "a.py", "patch_content": "@@ -1,1 +1,1 @@\n-hello a\n+world a\n"},
-            {"target_file": "b.py", "patch_content": "@@ -1,1 +1,1 @@\n-hello b\n+world b\n"}
+            {"target_file": str(tmp_path / 'a.py'), "patch_content": "@@ -1,1 +1,1 @@\n-hello a\n+world a\n"},
+            {"target_file": str(tmp_path / 'b.py'), "patch_content": "@@ -1,1 +1,1 @@\n-hello b\n+world b\n"}
         ]
 
         res = batch_patch_files(patches=patches, dry_run=False)
@@ -44,14 +44,14 @@ class TestBatchTransactions:
         file_b.write_text("hello b\n")
 
         patches = [
-            {"target_file": "a.py", "patch_content": "@@ -1,1 +1,1 @@\n-hello a\n+world a\n"},
+            {"target_file": str(tmp_path / 'a.py'), "patch_content": "@@ -1,1 +1,1 @@\n-hello a\n+world a\n"},
             # File B has wrong context, which triggers validation failure
-            {"target_file": "b.py", "patch_content": "@@ -1,1 +1,1 @@\n-wrong context\n+world b\n"}
+            {"target_file": str(tmp_path / 'b.py'), "patch_content": "@@ -1,1 +1,1 @@\n-wrong context\n+world b\n"}
         ]
 
         res = batch_patch_files(patches=patches, dry_run=False)
         assert "error" in res
-        assert "Validation failed for file b.py" in res["error"]
+        assert f"Validation failed for file {tmp_path / 'b.py'}" in res["error"]
 
         # Atomic rollback check: verify BOTH files remain untouched
         assert file_a.read_text() == "hello a\n"
@@ -91,7 +91,7 @@ class TestBatchTransactions:
         file_a.write_text("x = 'v1'\n")
 
         patches = [
-            {"target_file": "a.py", "search_content": "x = 'v1'", "replace_content": "x = 'patched'"}
+            {"target_file": str(tmp_path / 'a.py'), "search_content": "x = 'v1'", "replace_content": "x = 'patched'"}
         ]
 
         real_validate = ValidationService.validate_file
@@ -138,7 +138,7 @@ class TestBatchTransactions:
         app_file.write_text("function foo() {\n  return 1;\n}\nfunction bar() {\n  return 2;\n}\n")
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replacements=[
                 {"symbol_name": "foo", "symbol_scope": "body", "replace_content": "  return 100;"},
                 {"symbol_name": "bar", "symbol_scope": "body", "replace_content": "  return 200;"},
@@ -160,18 +160,18 @@ class TestBatchTransactions:
 
         res_dry = patch_file(
             files=[
-                {"target_file": "f1.py", "search_content": "a = 1", "replace_content": "a = 10"},
-                {"target_file": "f2.py", "search_content": "b = 2", "replace_content": "b = 20"},
+                {"target_file": str(tmp_path / 'f1.py'), "search_content": "a = 1", "replace_content": "a = 10"},
+                {"target_file": str(tmp_path / 'f2.py'), "search_content": "b = 2", "replace_content": "b = 20"},
             ],
             dry_run=True
         )
 
-        assert res_dry["target_file"] == "f1.py"
+        assert res_dry["target_file"] == str(tmp_path / "f1.py")
         assert "diff_content" not in res_dry
         assert res_dry["modified_files"] is not None
         assert len(res_dry["modified_files"]) == 2
-        assert res_dry["modified_files"][0]["target_file"] == "f1.py"
-        assert res_dry["modified_files"][1]["target_file"] == "f2.py"
+        assert res_dry["modified_files"][0]["target_file"] == str(tmp_path / "f1.py")
+        assert res_dry["modified_files"][1]["target_file"] == str(tmp_path / "f2.py")
 
         # Test apply_last_dry_run
         run_id = res_dry["run_id"]
@@ -182,7 +182,7 @@ class TestBatchTransactions:
         from patchitright_mcp.patch_file import apply_last_dry_run
         res_applied = apply_last_dry_run(run_id)
         assert res_applied["success"] is True
-        assert res_applied["target_file"] == "f1.py"
+        assert res_applied["target_file"] == str(tmp_path / "f1.py")
         assert res_applied["modified_files"] is not None
         assert f1.read_text() == "a = 10\n"
         assert f2.read_text() == "b = 20\n"
@@ -196,8 +196,8 @@ class TestBatchTransactions:
 
         res = patch_file(
             files=[
-                {"target_file": "file1.py", "search_content": "hello", "replace_content": "world 1"},
-                {"target_file": "./file1.py", "search_content": "world 1", "replace_content": "world 2"},
+                {"target_file": str(tmp_path / 'file1.py'), "search_content": "hello", "replace_content": "world 1"},
+                {"target_file": str(tmp_path / './file1.py'), "search_content": "world 1", "replace_content": "world 2"},
             ]
         )
 
@@ -215,8 +215,8 @@ class TestBatchTransactions:
 
         res = patch_file(
             files=[
-                {"target_file": "file1.py", "search_content": "hello 1", "replace_content": "world 1"},
-                {"target_file": "file2.py", "search_content": "hello 2", "replace_content": "world 2"},
+                {"target_file": str(tmp_path / 'file1.py'), "search_content": "hello 1", "replace_content": "world 1"},
+                {"target_file": str(tmp_path / 'file2.py'), "search_content": "hello 2", "replace_content": "world 2"},
             ],
             dry_run=False
         )
@@ -233,8 +233,8 @@ class TestBatchTransactions:
         f1.write_text("hello\n")
 
         res = patch_file(
-            target_file="file1.py",
-            files=[{"target_file": "file1.py", "search_content": "hello", "replace_content": "world"}]
+            target_file=str(tmp_path / 'file1.py'),
+            files=[{"target_file": str(tmp_path / 'file1.py'), "search_content": "hello", "replace_content": "world"}]
         )
 
         assert "error" in res
@@ -269,7 +269,7 @@ class TestDryRunReturnsRunId:
         f.write_text("line 1\nline 2\nline 3\n")
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=True,
@@ -303,8 +303,8 @@ class TestDryRunReturnsRunId:
 
         res = batch_patch_files(
             patches=[
-                {"target_file": "a.py", "patch_content": diff_a},
-                {"target_file": "b.py", "patch_content": diff_b},
+                {"target_file": str(tmp_path / 'a.py'), "patch_content": diff_a},
+                {"target_file": str(tmp_path / 'b.py'), "patch_content": diff_b},
             ],
             dry_run=True,
         )
@@ -322,7 +322,7 @@ class TestDryRunReturnsRunId:
         f.write_text("line 1\nline 2\nline 3\n")
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=False,
@@ -343,7 +343,7 @@ class TestApplyLastDryRun:
         f.write_text(original)
 
         dry_res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=True,
@@ -373,7 +373,7 @@ class TestApplyLastDryRun:
         f.write_text("line 1\nline 2\nline 3\n")
 
         dry_res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=True,
@@ -409,8 +409,8 @@ class TestApplyLastDryRun:
 
         dry_res = batch_patch_files(
             patches=[
-                {"target_file": "a.py", "patch_content": diff_a},
-                {"target_file": "b.py", "patch_content": diff_b},
+                {"target_file": str(tmp_path / 'a.py'), "patch_content": diff_a},
+                {"target_file": str(tmp_path / 'b.py'), "patch_content": diff_b},
             ],
             dry_run=True,
         )
@@ -431,7 +431,7 @@ class TestApplyLastDryRun:
 
         # Patch with LF
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2\n",
             replace_content="modified line 2\n",
             dry_run=False
@@ -449,7 +449,7 @@ class TestApplyLastDryRun:
 
         # Patch that introduces a syntax error
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="    pass",
             replace_content="    pass\n    if :",
             dry_run=False
@@ -468,7 +468,7 @@ class TestApplyLastDryRun:
 
         # Edit line 4 and line 2 in one call
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             replacements=[
                 {"search_content": "line 2", "replace_content": "new line 2\nand extra 2", "start_line": 2, "end_line": 2},
                 {"search_content": "line 4", "replace_content": "new line 4\nand extra 4", "start_line": 4, "end_line": 4},
@@ -486,7 +486,7 @@ class TestApplyLastDryRun:
         app_file.write_text("x = 1\ny = 2\n")
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             replacements=[
                 {"search_content": "x = 1", "replace_content": "def func():\n    x = 1", "start_line": 1, "end_line": 1},
                 {"search_content": "y = 2", "replace_content": "    y = 2", "start_line": 2, "end_line": 2},
@@ -505,7 +505,7 @@ class TestApplyLastDryRun:
 
         # Patch that introduces an unused import (F401)
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="    pass",
             replace_content="    import os\n    pass",
             dry_run=False
@@ -526,9 +526,9 @@ class TestApplyLastDryRun:
         # Fail late in batch (syntax error in keep.py patch) -> created/deleted files must stay untouched
         fail_res = patch_file(
             files=[
-                {"target_file": "obsolete.py", "action": "delete"},
-                {"target_file": "fresh.py", "action": "write", "code_content": "NEW = 1\n"},
-                {"target_file": "keep.py", "action": "patch", "search_content": "x = 1", "replace_content": "if :"},
+                {"target_file": str(tmp_path / 'obsolete.py'), "action": "delete"},
+                {"target_file": str(tmp_path / 'fresh.py'), "action": "write", "code_content": "NEW = 1\n"},
+                {"target_file": str(tmp_path / 'keep.py'), "action": "patch", "search_content": "x = 1", "replace_content": "if :"},
             ]
         )
         assert "error" in fail_res
@@ -541,9 +541,9 @@ class TestApplyLastDryRun:
 
         dry_res = patch_file(
             files=[
-                {"target_file": "obsolete.py", "action": "delete"},
-                {"target_file": "fresh.py", "action": "write", "code_content": "NEW = 1\n"},
-                {"target_file": "keep.py", "action": "patch", "search_content": "x = 1", "replace_content": "x = 2"},
+                {"target_file": str(tmp_path / 'obsolete.py'), "action": "delete"},
+                {"target_file": str(tmp_path / 'fresh.py'), "action": "write", "code_content": "NEW = 1\n"},
+                {"target_file": str(tmp_path / 'keep.py'), "action": "patch", "search_content": "x = 1", "replace_content": "x = 2"},
             ],
             dry_run=True,
         )
@@ -583,7 +583,7 @@ class TestNestedCanonicalBackupRecovery:
         with monkeypatch.context() as m:
             m.setattr(FileTransaction, "commit", _raise_oserror)
             res = patch_file(
-                target_file="src/components/Button.tsx",
+                target_file=str(tmp_path / 'src/components/Button.tsx'),
                 search_content="() => 1",
                 replace_content="() => 2",
             )
@@ -601,12 +601,12 @@ class TestNestedCanonicalBackupRecovery:
             res = patch_file(
                 files=[
                     {
-                        "target_file": "src/components/Button.tsx",
+                        "target_file": str(tmp_path / 'src/components/Button.tsx'),
                         "search_content": "() => 1",
                         "replace_content": "() => 2",
                     },
                     {
-                        "target_file": "src/components/Card.tsx",
+                        "target_file": str(tmp_path / 'src/components/Card.tsx'),
                         "search_content": "() => 1",
                         "replace_content": "() => 2",
                     },
@@ -626,7 +626,7 @@ class TestNestedCanonicalBackupRecovery:
         with monkeypatch.context() as m:
             m.setattr(FileTransaction, "commit", _raise_oserror)
             res = write_file(
-                target_file="src/components/Button.tsx",
+                target_file=str(tmp_path / 'src/components/Button.tsx'),
                 content="export const Button = () => 3;\n",
                 overwrite=True,
             )
@@ -640,7 +640,7 @@ class TestNestedCanonicalBackupRecovery:
 
         # 4. apply_last_dry_run on nested path
         dry_res = patch_file(
-            target_file="src/components/Button.tsx",
+            target_file=str(tmp_path / 'src/components/Button.tsx'),
             search_content="() => 1",
             replace_content="() => 4",
             dry_run=True,
@@ -677,7 +677,7 @@ class TestSnapshotOptimisticLocking:
 
         with monkeypatch.context() as m:
             m.setattr(ValidationService, "validate_file", _create_mid_validate)
-            res = write_file(target_file="new.py", code_content="x = 1\n")
+            res = write_file(target_file=str(tmp_path / 'new.py'), code_content="x = 1\n")
 
         assert "error" in res
         assert "Optimistic Locking Conflict" in res["error"]
@@ -693,7 +693,7 @@ class TestSnapshotOptimisticLocking:
 
         with monkeypatch.context() as m:
             m.setattr(ValidationService, "validate_file", _edit_mid_validate)
-            res = write_file(target_file="existing.py", code_content="a = 2\n", allow_overwrite=True)
+            res = write_file(target_file=str(tmp_path / 'existing.py'), code_content="a = 2\n", allow_overwrite=True)
 
         assert "error" in res
         assert "Optimistic Locking Conflict" in res["error"]
@@ -720,8 +720,8 @@ class TestSnapshotOptimisticLocking:
         with monkeypatch.context() as m:
             m.setattr(ValidationService, "validate_file", _mutate_src_cut)
             res = write_file(
-                target_file="dest_cut.py",
-                source_file="src_cut.py",
+                target_file=str(tmp_path / 'dest_cut.py'),
+                source_file=str(tmp_path / 'src_cut.py'),
                 source_start_line=4,
                 source_end_line=5,
                 cut_source=True,
@@ -744,8 +744,8 @@ class TestSnapshotOptimisticLocking:
         with monkeypatch.context() as m:
             m.setattr(ValidationService, "validate_file", _mutate_src_del)
             res = write_file(
-                target_file="dest_del.py",
-                source_file="src_del.py",
+                target_file=str(tmp_path / 'dest_del.py'),
+                source_file=str(tmp_path / 'src_del.py'),
                 delete_source=True,
             )
 
@@ -763,7 +763,7 @@ class TestSnapshotOptimisticLocking:
         f.write_text("v = 'v1'\n")
 
         dry_res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="v = 'v1'",
             replace_content="v = 'patched'",
             dry_run=True,
@@ -800,7 +800,7 @@ class TestSnapshotOptimisticLocking:
             tx = FileTransaction(tmp_path)
             tx.register_file(target, original_bytes=original_bytes)
             pf = {
-                "target_file": "a.py",
+                "target_file": str(tmp_path / 'a.py'),
                 "target_path": target,
                 "patched_content": "x = 2\n",
                 "file_content": "x = 1\n",

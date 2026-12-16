@@ -30,12 +30,28 @@ from .retry_stash import (
     set_current_cancel_event,
 )
 from .tool_schemas import get_tool_schemas
+from .workspace import find_relative_path_arguments, format_relative_path_error
 
 # Create the MCP server instance
 server = Server("patchitright-mcp")
 
 DEFAULT_TIMEOUT = 10.0
 _RETRY_EXEC_CTX = threading.local()
+
+_BASE_RETRY_HINT = (
+    "Pass retry_run_id with only changed fields to reuse previous arguments without resending unchanged payloads; "
+    "set a field to null to remove it from the previous arguments."
+)
+_ARRAY_RETRY_HINT = (
+    " In files/replacements, include 0-based index on each item to update only those entries "
+    "(omitting index replaces the entire array)."
+)
+
+
+def _build_retry_hint(effective_args: dict) -> str:
+    """Return a concise recovery hint for stashed failed calls."""
+    has_indexed_array = bool(effective_args.get("files") or effective_args.get("replacements"))
+    return _BASE_RETRY_HINT + _ARRAY_RETRY_HINT if has_indexed_array else _BASE_RETRY_HINT
 
 
 def _is_show_legacy_enabled() -> bool:
@@ -125,6 +141,7 @@ def _finalize_retryable_result(
         if new_run_id is not None:
             res = dict(res)
             res["run_id"] = new_run_id
+            res["retry_hint"] = _build_retry_hint(effective_args)
     elif retry_run_id is not None:
         is_dry_run = bool(effective_args.get("dry_run", False)) or bool(res.get("dryRun", False))
         if is_dry_run:
@@ -271,6 +288,7 @@ async def _dispatch_tool(name: str, arguments: dict) -> CallToolResult:
         }
         if timeout_run_id is not None:
             error_report["run_id"] = timeout_run_id
+            error_report["retry_hint"] = _build_retry_hint(effective_args)
         return _format_tool_result(error_report)
     except Exception as e:
         if is_retryable_tool:
@@ -378,6 +396,15 @@ def _execute_write_file(arguments: dict) -> CallToolResult:
                 {"success": False, "error": "Error: Either code_content or source_file is required."},
             )
 
+        relative_offenders = find_relative_path_arguments(effective_args)
+        if relative_offenders:
+            return _finalize_retryable_result(
+                "write_file",
+                effective_args,
+                retry_run_id,
+                {"success": False, "error": format_relative_path_error(relative_offenders)},
+            )
+
         op_kwargs = _build_shared_op_kwargs(effective_args)
         op_kwargs.pop("source_file", None)
         res = write_file(
@@ -410,6 +437,11 @@ def _execute_batch_patch_files(arguments: dict) -> CallToolResult:
     patches = arguments.get("patches")
     if not patches:
         return _format_text_error("Error: patches array is required for batch_patch_files.")
+    relative_offenders = find_relative_path_arguments(arguments, include_patches=True)
+    if relative_offenders:
+        return _format_tool_result(
+            {"success": False, "error": format_relative_path_error(relative_offenders)}
+        )
     dry_run = bool(arguments.get("dry_run", False))
     bypass_validation = bool(arguments.get("bypass_validation", False))
 
@@ -448,6 +480,15 @@ def _execute_patch_file(arguments: dict) -> CallToolResult:
                 effective_args,
                 retry_run_id,
                 {"success": False, "error": "Error: Either 'target_file', 'target_files', 'target_glob', or 'files' is required."},
+            )
+
+        relative_offenders = find_relative_path_arguments(effective_args)
+        if relative_offenders:
+            return _finalize_retryable_result(
+                "patch_file",
+                effective_args,
+                retry_run_id,
+                {"success": False, "error": format_relative_path_error(relative_offenders)},
             )
 
         op_kwargs = _build_shared_op_kwargs(effective_args)

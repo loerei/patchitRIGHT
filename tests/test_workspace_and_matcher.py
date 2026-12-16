@@ -62,9 +62,9 @@ def test_workspace_resolve_safe_path_security(tmp_path):
     with pytest.raises(ValueError, match="fatal_context_mismatch"):
         ws.resolve_safe_path("../outside.py")
 
-    # 2. Relative path resolved safely
-    rel_path = ws.resolve_safe_path("src/app.py")
-    assert rel_path == (tmp_path / "src" / "app.py").resolve()
+    # 2. Relative path rejected
+    with pytest.raises(ValueError, match="absolute_path_required"):
+        ws.resolve_safe_path("src/app.py")
 
     # 3. Absolute path resolved
     abs_target = tmp_path / "absolute_file.txt"

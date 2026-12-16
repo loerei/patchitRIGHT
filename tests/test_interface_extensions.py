@@ -22,7 +22,7 @@ class TestTargetBroadcastAndSkip:
         f3.write_text("LEGACY = 3\n")
 
         strict_fail = patch_file(
-            target_files=["a.py", "b.py", "c.py"],
+            target_files=[str(f1), str(f2), str(f3)],
             search_content="LEGACY",
             replace_content="UPDATED",
         )
@@ -31,7 +31,7 @@ class TestTargetBroadcastAndSkip:
         assert f3.read_text() == "LEGACY = 3\n"
 
         res_skip = patch_file(
-            target_files=["a.py", "b.py", "c.py"],
+            target_files=[str(f1), str(f2), str(f3)],
             search_content="LEGACY",
             replace_content="UPDATED",
             skip_unmatched=True,
@@ -40,11 +40,11 @@ class TestTargetBroadcastAndSkip:
         assert f1.read_text() == "UPDATED = 1\n"
         assert f2.read_text() == "MODERN = 2\n"
         assert f3.read_text() == "UPDATED = 3\n"
-        assert [s["target_file"] for s in res_skip["skipped_files"]] == ["b.py"]
+        assert [s["target_file"] for s in res_skip["skipped_files"]] == [str(f2)]
         assert len(res_skip["modified_files"]) == 2
 
         all_skipped = patch_file(
-            target_files=["b.py"],
+            target_files=[str(f2)],
             search_content="NON_EXISTENT",
             replace_content="X",
             skip_unmatched=True,
@@ -63,7 +63,7 @@ class TestTargetBroadcastAndSkip:
         (tmp_path / "node_modules" / "pkg" / "ignored.py").write_text("OLD_FLAG = False\n")
 
         res = patch_file(
-            target_glob="**/*.py",
+            target_glob=f"{tmp_path.as_posix()}/**/*.py",
             search_content="OLD_FLAG",
             replace_content="NEW_FLAG",
         )
@@ -74,7 +74,7 @@ class TestTargetBroadcastAndSkip:
         assert (tmp_path / "node_modules" / "pkg" / "ignored.py").read_text() == "OLD_FLAG = False\n"
 
         empty_glob = patch_file(
-            target_glob="nonexistent/**/*.py",
+            target_glob=f"{tmp_path.as_posix()}/nonexistent/**/*.py",
             search_content="A",
             replace_content="B",
         )
@@ -92,8 +92,8 @@ class TestTargetBroadcastAndSkip:
             search_content="TOKEN = 'old'",
             replace_content="TOKEN = 'shared'",
             files=[
-                {"target_file": "m1.py"},
-                {"target_file": "m2.py", "replace_content": "TOKEN = 'override'"},
+                {"target_file": str(f1)},
+                {"target_file": str(f2), "replace_content": "TOKEN = 'override'"},
             ],
         )
         assert res["success"] is True
@@ -110,7 +110,7 @@ class TestExpectedOccurrencesAndGuardedRanges:
         target.write_text("a = V1\nb = V1\nc = 3\n")
 
         conflict = patch_file(
-            target_file="occ.py",
+            target_file=str(target),
             search_content="V1",
             replace_content="V2",
             expected_occurrences=2,
@@ -120,7 +120,7 @@ class TestExpectedOccurrencesAndGuardedRanges:
         assert "conflicts" in conflict["error"].lower()
 
         under_match = patch_file(
-            target_file="occ.py",
+            target_file=str(target),
             search_content="V1",
             replace_content="V2",
             expected_occurrences=3,
@@ -131,7 +131,7 @@ class TestExpectedOccurrencesAndGuardedRanges:
         assert target.read_text() == "a = V1\nb = V1\nc = 3\n"
 
         ok = patch_file(
-            target_file="occ.py",
+            target_file=str(target),
             search_content="V1",
             replace_content="V2",
             expected_occurrences=2,
@@ -146,7 +146,7 @@ class TestExpectedOccurrencesAndGuardedRanges:
         target.write_text("line1 = 1\nold_start = 2\nold_mid = 3\nold_end = 4\nline5 = 5\n")
 
         unguarded = patch_file(
-            target_file="ranges.py",
+            target_file=str(target),
             start_line=2,
             end_line=4,
             replace_content="replaced = 0",
@@ -155,7 +155,7 @@ class TestExpectedOccurrencesAndGuardedRanges:
         assert "require" in unguarded["error"].lower()
 
         bad_guard = patch_file(
-            target_file="ranges.py",
+            target_file=str(target),
             start_line=2,
             end_line=4,
             start_anchor="wrong_anchor",
@@ -165,7 +165,7 @@ class TestExpectedOccurrencesAndGuardedRanges:
         assert "old_start = 2" in bad_guard["error"]
 
         delete_res = patch_file(
-            target_file="ranges.py",
+            target_file=str(target),
             start_line=2,
             end_line=4,
             start_anchor="old_start = 2",
@@ -176,7 +176,7 @@ class TestExpectedOccurrencesAndGuardedRanges:
         assert target.read_text() == "line1 = 1\nline5 = 5\n"
 
         replace_res = patch_file(
-            target_file="ranges.py",
+            target_file=str(target),
             start_line=2,
             end_line=2,
             line_filter="line5 = 5",
@@ -208,8 +208,8 @@ class TestCrossFileResearchExtractionWorkflows:
 
         # 1. Extract slice L74..L76 into new guard.ts via write_file (bypass TS external binary dependency by .py? Or test .ts directly!)
         res_new = write_file(
-            target_file="guard.ts",
-            source_file="research.md",
+            target_file=str(tmp_path / "guard.ts"),
+            source_file=str(research),
             source_start_line=74,
             source_end_line=76,
             source_start_anchor="export function checkGuard",
@@ -229,9 +229,9 @@ class TestCrossFileResearchExtractionWorkflows:
             encoding="utf-8",
         )
         res_patch = patch_file(
-            target_file="update.ts",
+            target_file=str(update_ts),
             search_content="export function updateRecord(id: string): string {\n  return id;\n}",
-            source_file="research.md",
+            source_file=str(research),
             source_start_line=100,
             source_end_line=102,
             source_start_anchor="export function updateRecord",
@@ -253,9 +253,9 @@ class TestCrossFileResearchExtractionWorkflows:
 
         # Rollback: if target patch fails (search_content not found), cut_source must NOT modify snippets.py
         fail_cut = patch_file(
-            target_file="consumer.py",
+            target_file=str(target),
             search_content="MISSING_VAR = 0",
-            source_file="snippets.py",
+            source_file=str(src),
             source_start_line=2,
             source_end_line=2,
             cut_source=True,
@@ -265,10 +265,10 @@ class TestCrossFileResearchExtractionWorkflows:
 
         # Overlapping cut_source operations against same source_file must be rejected
         conflict_cut = patch_file(
-            target_file="consumer.py",
+            target_file=str(target),
             replacements=[
-                {"search_content": "X = 0", "source_file": "snippets.py", "source_start_line": 1, "source_end_line": 2, "cut_source": True},
-                {"search_content": "Y = 1", "source_file": "snippets.py", "source_start_line": 2, "source_end_line": 3, "cut_source": True},
+                {"search_content": "X = 0", "source_file": str(src), "source_start_line": 1, "source_end_line": 2, "cut_source": True},
+                {"search_content": "Y = 1", "source_file": str(src), "source_start_line": 2, "source_end_line": 3, "cut_source": True},
             ],
         )
         assert "error" in conflict_cut
@@ -277,10 +277,10 @@ class TestCrossFileResearchExtractionWorkflows:
 
         # Non-overlapping multi-cut in replacements[] succeeds atomically
         multi_cut = patch_file(
-            target_file="consumer.py",
+            target_file=str(target),
             replacements=[
-                {"search_content": "X = 0", "source_file": "snippets.py", "source_start_line": 1, "source_end_line": 1, "cut_source": True},
-                {"search_content": "Y = 1", "source_file": "snippets.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
+                {"search_content": "X = 0", "source_file": str(src), "source_start_line": 1, "source_end_line": 1, "cut_source": True},
+                {"search_content": "Y = 1", "source_file": str(src), "source_start_line": 2, "source_end_line": 2, "cut_source": True},
             ],
         )
         assert multi_cut["success"] is True
@@ -293,9 +293,9 @@ class TestCrossFileResearchExtractionWorkflows:
 
         # Valid replacements[] item pulling replace_content from source_file slice + cut_source
         ok_res = patch_file(
-            target_file="consumer.py",
+            target_file=str(target),
             replacements=[
-                {"search_content": "X = 0", "source_file": "snippets.py", "source_start_line": 2, "source_end_line": 2, "cut_source": True},
+                {"search_content": "X = 0", "source_file": str(src), "source_start_line": 2, "source_end_line": 2, "cut_source": True},
                 {"search_content": "Y = 1", "replace_content": "Y = 9"},
             ],
         )
@@ -313,7 +313,7 @@ async def test_mcp_call_tool_end_to_end_extensions(tmp_path, monkeypatch):
     (tmp_path / "src" / "two.py").write_text("VER = 'v1'\n")
 
     raw_patch = await call_tool("patch_file", {
-        "target_glob": "src/*.py",
+        "target_glob": f"{tmp_path.as_posix()}/src/*.py",
         "search_content": "VER = 'v1'",
         "replace_content": "VER = 'v2'",
         "expected_occurrences": 1,
@@ -325,8 +325,8 @@ async def test_mcp_call_tool_end_to_end_extensions(tmp_path, monkeypatch):
     assert (tmp_path / "src" / "two.py").read_text() == "VER = 'v2'\n"
 
     raw_write = await call_tool("write_file", {
-        "target_file": "src/extracted.py",
-        "source_file": "src/one.py",
+        "target_file": str(tmp_path / "src" / "extracted.py"),
+        "source_file": str(tmp_path / "src" / "one.py"),
         "source_start_line": 1,
         "source_end_line": 1,
         "dry_run": True,
