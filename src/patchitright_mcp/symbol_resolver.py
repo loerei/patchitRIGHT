@@ -135,8 +135,7 @@ _JS_TS_WRAPPER_EXPR_TYPES = frozenset({
 def _get_ts_parser(language: str):
     """Return a tree-sitter parser for language, or None if unavailable."""
     try:
-        from tree_sitter_language_pack import get_parser
-        return get_parser(language)
+        return body_parser.get_treesitter_parser(language)
     except Exception as exc:
         logger.debug("tree-sitter parser unavailable for %s: %s", language, exc)
         return None

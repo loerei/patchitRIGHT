@@ -899,4 +899,125 @@ class TestParsedTreeContextAndPruning:
         assert proxy_tree.counter["visited_nodes"] < 100
 
 
+class TestThreadSafeTreeSitterParserAcquisition:
+    """Thread-local isolation, invalidation, unhashable fallback, ImportError, and reuse tests."""
+
+    def test_get_treesitter_parser_thread_isolation_invalidation_and_unhashable(self, monkeypatch):
+        import threading
+        import tree_sitter_language_pack
+
+        from patchitright_mcp.body_parser import get_treesitter_parser
+
+        # Same thread returns identical cached Parser instance
+        p1 = get_treesitter_parser("typescript")
+        p2 = get_treesitter_parser("typescript")
+        assert p1 is p2
+
+        # Concurrent threads get distinct Parser instances (never shared across threads)
+        barrier = threading.Barrier(2, timeout=5.0)
+        results: dict[str, object] = {}
+        errors: list[BaseException] = []
+
+        def _worker(label: str) -> None:
+            try:
+                barrier.wait()
+                first = get_treesitter_parser("typescript")
+                second = get_treesitter_parser("typescript")
+                assert first is second
+                results[label] = first
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_worker, args=("t1",))
+        t2 = threading.Thread(target=_worker, args=("t2",))
+        t1.start()
+        t2.start()
+        try:
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        finally:
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        assert not t1.is_alive() and not t2.is_alive()
+        assert not errors
+        assert results["t1"] is not results["t2"]
+        assert results["t1"] is not p1
+
+        # Monkeypatching tree_sitter_language_pack.get_parser invalidates the thread-local cache
+        orig_get_parser = tree_sitter_language_pack.get_parser
+        sentinel_parser = object()
+        monkeypatch.setattr("tree_sitter_language_pack.get_parser", lambda lang: sentinel_parser)
+        assert get_treesitter_parser("typescript") is sentinel_parser
+
+        # Unhashable callable bypasses caching without raising TypeError
+        class _UnhashableCallable:
+            __hash__ = None
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __call__(self, lang: str):
+                self.calls += 1
+                return orig_get_parser(lang)
+
+        unhashable = _UnhashableCallable()
+        monkeypatch.setattr("tree_sitter_language_pack.get_parser", unhashable)
+        u1 = get_treesitter_parser("typescript")
+        u2 = get_treesitter_parser("typescript")
+        assert u1 is not None and u2 is not None
+        assert unhashable.calls == 2
+
+    def test_get_treesitter_parser_import_error_and_bracket_matcher_fallback(self, monkeypatch):
+        import sys
+
+        from patchitright_mcp.body_parser import get_treesitter_parser
+
+        monkeypatch.setitem(sys.modules, "tree_sitter_language_pack", None)
+        with pytest.raises(ImportError):
+            get_treesitter_parser("typescript")
+
+        body = get_body_range("function foo() { return 1; }", "app.js", 1, 1)
+        assert body == BodyRange(
+            start_line=1,
+            start_col=16,
+            end_line=1,
+            end_col=27,
+            is_expression=False,
+            delimiter_type="brace",
+        )
+
+    def test_get_body_range_reuses_thread_local_parser_on_same_thread(self, monkeypatch):
+        import tree_sitter_language_pack
+
+        orig_get_parser = tree_sitter_language_pack.get_parser
+
+        class _SpyGetParser:
+            def __init__(self) -> None:
+                self.call_count = 0
+
+            def __call__(self, lang: str):
+                self.call_count += 1
+                return orig_get_parser(lang)
+
+        spy = _SpyGetParser()
+        monkeypatch.setattr("tree_sitter_language_pack.get_parser", spy)
+
+        src = "function a() { return 1; }\n"
+        r1 = get_body_range(src, "app.ts", 1, 1)
+        r2 = get_body_range(src, "app.ts", 1, 1)
+
+        expected = BodyRange(
+            start_line=1,
+            start_col=14,
+            end_line=1,
+            end_col=25,
+            is_expression=False,
+            delimiter_type="brace",
+        )
+        assert r1 == expected
+        assert r2 == expected
+        assert spy.call_count == 1
+
+
 

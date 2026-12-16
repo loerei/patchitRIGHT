@@ -595,3 +595,33 @@ class TestParsedTreeReuseAndSizeLimits:
         assert syms
         assert all(s.kind == "fallback" for s in syms)
 
+    def test_resolve_symbol_reuses_thread_local_treesitter_parser(self, monkeypatch):
+        import tree_sitter_language_pack
+
+        from patchitright_mcp import body_parser, symbol_resolver
+
+        orig_get_parser = tree_sitter_language_pack.get_parser
+
+        class _SpyGetParser:
+            def __init__(self) -> None:
+                self.call_count = 0
+
+            def __call__(self, lang: str):
+                self.call_count += 1
+                return orig_get_parser(lang)
+
+        spy = _SpyGetParser()
+        monkeypatch.setattr("tree_sitter_language_pack.get_parser", spy)
+
+        src = "function a() { return 1; }\n"
+        m1 = resolve_symbol("app.ts", src, "a")
+        m2 = resolve_symbol("app.ts", src, "a")
+
+        assert m1 == m2
+        assert m1.name == "a"
+        assert (m1.start_line, m1.end_line) == (1, 1)
+        assert m1.kind == "function"
+        assert spy.call_count == 1
+        assert symbol_resolver._get_ts_parser("typescript") is body_parser.get_treesitter_parser("typescript")
+        assert spy.call_count == 1
+

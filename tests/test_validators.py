@@ -1332,6 +1332,31 @@ def test_validation_service_jsonc_json5_routing_fastpath_and_linter_suggestions(
         assert "@biomejs/biome" in suggestion
 
 
+def test_jsts_validator_reuses_thread_local_treesitter_parser(monkeypatch):
+    import tree_sitter_language_pack
+
+    orig_get_parser = tree_sitter_language_pack.get_parser
+
+    class _SpyGetParser:
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        def __call__(self, lang: str):
+            self.call_count += 1
+            return orig_get_parser(lang)
+
+    spy = _SpyGetParser()
+    monkeypatch.setattr("tree_sitter_language_pack.get_parser", spy)
+
+    val = JsTsValidator()
+    val.validate("const a: number = 1;\n", "a.ts")
+    val.validate("const a: number = 1;\n", "a.ts")
+    with pytest.raises(SyntaxValidationError):
+        val.validate("const a: number = ;\n", "a.ts")
+
+    assert spy.call_count == 1
+
+
 
 
 

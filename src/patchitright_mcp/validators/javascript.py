@@ -5,7 +5,7 @@ from pathlib import Path
 from ._tool_lookup import get_tool_lookup_cache
 from .base import BaseValidator
 from .errors import SyntaxValidationError
-from ..body_parser import detect_language, is_treesitter_size_exceeded
+from ..body_parser import detect_language, get_treesitter_parser, is_treesitter_size_exceeded
 from ..utils_log import log_step
 
 _WIN_CMD_META_RE = re.compile(r'[&|<>^%!"\r\n]')
@@ -87,8 +87,7 @@ class JsTsValidator(BaseValidator):
 
         lang = detect_language(filename) or "javascript"
         try:
-            from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
-            parser = get_parser(lang)
+            parser = get_treesitter_parser(lang)
         except Exception as e:
             log_step(f"JsTsValidator.validate: tree-sitter unavailable ({e}), skipping")
             return

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -132,6 +133,29 @@ def is_treesitter_size_exceeded(file_content: str) -> bool:
     line_count = file_content.count("\n") + 1
     large_file, _ = _check_large_file(file_content, line_count)
     return large_file
+
+
+_TS_PARSER_LOCAL = threading.local()
+
+
+def get_treesitter_parser(language: str):
+    """Return a thread-local tree-sitter Parser for language (safe across worker threads)."""
+    from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
+
+    try:
+        key = (language, get_parser)
+        hash(key)
+    except TypeError:
+        return get_parser(language)
+    parsers: dict[tuple[str, Any], Any] | None = getattr(_TS_PARSER_LOCAL, "parsers", None)
+    if parsers is None:
+        parsers = {}
+        _TS_PARSER_LOCAL.parsers = parsers
+    parser = parsers.get(key)
+    if parser is None:
+        parser = get_parser(language)
+        parsers[key] = parser
+    return parser
 
 
 def _check_large_file(source: str, line_count: int) -> tuple[bool, int]:
@@ -473,9 +497,7 @@ def _try_tree_sitter(
         source_bytes = parsed_context.source_bytes
         lines = parsed_context.norm_source.split("\n")
     else:
-        from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
-
-        parser = get_parser(language)
+        parser = get_treesitter_parser(language)
         source_bytes = source.encode("utf-8")
         tree = parser.parse(source_bytes)
         lines = source.split("\n")
