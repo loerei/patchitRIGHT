@@ -1,8 +1,8 @@
 import ast
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+from ._tool_lookup import get_tool_lookup_cache
 from .base import BaseValidator
 from .errors import SyntaxValidationError
 
@@ -31,7 +31,8 @@ class PythonValidator(BaseValidator):
             return []
 
         executable_dir = Path(sys.executable).parent
-        ruff_exe = shutil.which("ruff", path=str(executable_dir)) or shutil.which("ruff")
+        cache = get_tool_lookup_cache()
+        ruff_exe = cache.resolve_which("ruff", path=str(executable_dir)) or cache.resolve_which("ruff")
         if not ruff_exe:
             return []
 

@@ -1,8 +1,8 @@
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+from ._tool_lookup import get_tool_lookup_cache
 from .base import BaseValidator
 from .errors import SyntaxValidationError
 from ..body_parser import detect_language, is_treesitter_size_exceeded
@@ -42,23 +42,27 @@ class JsTsValidator(BaseValidator):
                 return p
         return target_dir if target_dir.exists() else Path.cwd()
 
-    def _get_biome_command(self, filename: str = "", mode: str = "check") -> tuple[str, list[str]] | None:
+    def _get_biome_command(
+        self,
+        filename: str = "",
+        mode: str = "check",
+        project_root: Path | None = None,
+    ) -> tuple[str, list[str]] | None:
         log_step(f"JsTsValidator: Checking for biome (mode={mode})...")
+        cache = get_tool_lookup_cache()
         # Check standard PATH
-        exe = shutil.which("biome")
+        exe = cache.resolve_which("biome")
         if exe:
             log_step(f"JsTsValidator: Found biome globally: {exe}")
             return exe, [mode]
 
         # Check local node_modules relative to the project root
-        project_root = self._resolve_project_root(filename)
-        bin_dir = project_root / "node_modules" / ".bin"
+        resolved_root = project_root if project_root is not None else self._resolve_project_root(filename)
         candidate_names = ("biome.exe", "biome.cmd", "biome") if sys.platform == "win32" else ("biome",)
-        for name in candidate_names:
-            candidate = bin_dir / name
-            if candidate.is_file():
-                log_step(f"JsTsValidator: Found biome locally: {candidate}")
-                return str(candidate), [mode]
+        local_exe = cache.resolve_local_bin(resolved_root, candidate_names)
+        if local_exe:
+            log_step(f"JsTsValidator: Found biome locally: {local_exe}")
+            return local_exe, [mode]
 
         log_step("JsTsValidator: No local biome binary found")
         return None
@@ -127,16 +131,19 @@ class JsTsValidator(BaseValidator):
         elif ignore_codesmell:
             mode = "format"
 
+        project_root = self._resolve_project_root(filename)
         try:
-            biome_cmd = self._get_biome_command(filename, mode=mode)
+            biome_cmd = self._get_biome_command(filename, mode=mode, project_root=project_root)
         except TypeError:
-            biome_cmd = self._get_biome_command(filename)
+            try:
+                biome_cmd = self._get_biome_command(filename, mode=mode)
+            except TypeError:
+                biome_cmd = self._get_biome_command(filename)
         if not biome_cmd:
             log_step("JsTsValidator.lint: biome not found, skipping lint")
             return []
-        
+
         biome_exe, base_args = biome_cmd
-        project_root = self._resolve_project_root(filename)
         stdin_path = filename
         if sys.platform == "win32" and biome_exe.lower().endswith((".cmd", ".bat")):
             if _WIN_CMD_META_RE.search(filename):
