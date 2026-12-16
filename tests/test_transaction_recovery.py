@@ -317,7 +317,7 @@ def test_resolve_transaction_root_upward_containment(tmp_path, monkeypatch):
         raise OSError("Simulated mid-commit crash")
 
     monkeypatch.setattr(FileTransaction, "commit", _boom)
-    res = patch_file(target_file="src/a.ts", search_content="x = 1", replace_content="x = 2")
+    res = patch_file(target_file=str(target), search_content="x = 1", replace_content="x = 2")
     assert "error" in res
     assert (child_ws / ".patchitRIGHT" / "backups" / "relative" / "src" / "a.ts").exists()
     assert not (tmp_path / ".patchitRIGHT").exists()

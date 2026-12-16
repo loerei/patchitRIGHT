@@ -22,7 +22,7 @@ class TestLineBasedInsertion:
 
         # Insert before line 1 (top of file)
         res1 = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=1,
             insert_content="import sys\n",
             dry_run=False
@@ -32,7 +32,7 @@ class TestLineBasedInsertion:
 
         # Insert before line 3 (which is now 'line 2')
         res2 = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=3,
             insert_content="# header comment",
             dry_run=False
@@ -42,7 +42,7 @@ class TestLineBasedInsertion:
 
         # Insert at EOF via -1
         res3 = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=-1,
             insert_content="# bottom comment",
             dry_run=False
@@ -58,7 +58,7 @@ class TestLineBasedInsertion:
         f.write_text("a = 1\n")
 
         res0 = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=0,
             insert_content="b = 2",
         )
@@ -66,7 +66,7 @@ class TestLineBasedInsertion:
         assert "must be >= 1 or -1" in res0["error"]
 
         res_neg = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=-2,
             insert_content="b = 2",
         )
@@ -81,7 +81,7 @@ class TestLineBasedInsertion:
         f.write_text("def foo():\n    pass\n")
 
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=1,
             symbol_name="foo",
             insert_content="x = 1"
@@ -97,7 +97,7 @@ class TestLineBasedInsertion:
         f.write_text("")
 
         res = patch_file(
-            target_file="empty.py",
+            target_file=str(tmp_path / "empty.py"),
             insert_line=1,
             insert_content="x = 42\n",
             dry_run=False
@@ -113,7 +113,7 @@ class TestLineBasedInsertion:
         f.write_text("a = 1\nb = 2\n")
 
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=2,
             insert_content="    raw_indent = True",
             auto_indent=False,
@@ -131,7 +131,7 @@ class TestLineBasedInsertion:
         f.write_bytes(b"line 1\r\nline 2\r\n")
 
         res = patch_file(
-            target_file="crlf.py",
+            target_file=str(tmp_path / "crlf.py"),
             insert_line=2,
             insert_content="new line",
             dry_run=False
@@ -149,7 +149,7 @@ class TestLineBasedInsertion:
         f.write_text("a = 1\nb = 2\n")
 
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=1,
             insert_content="import os",
             dry_run=True
@@ -171,8 +171,8 @@ class TestLineBasedInsertion:
 
         res = patch_file(
             files=[
-                {"target_file": "f1.py", "insert_line": 1, "insert_content": "# f1 header"},
-                {"target_file": "f2.py", "insert_line": 1, "insert_content": "# f2 header"},
+                {"target_file": str(f1), "insert_line": 1, "insert_content": "# f1 header"},
+                {"target_file": str(f2), "insert_line": 1, "insert_content": "# f2 header"},
             ],
             dry_run=False
         )
@@ -189,7 +189,7 @@ class TestLineBasedInsertion:
 
         # Insert at blank line 2
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=2,
             insert_content="x = 10\ny = 20\n",
             auto_indent=True,
@@ -208,7 +208,7 @@ class TestLineBasedInsertion:
         f.write_text("def foo():\n\tpass\n")
 
         res = patch_file(
-            target_file="tab.py",
+            target_file=str(tmp_path / "tab.py"),
             insert_line=2,
             insert_content="x = 1",
             auto_indent=True,
@@ -226,7 +226,7 @@ class TestLineBasedInsertion:
         f.write_text("    a = 1\n    b = 2\n")
 
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=2,
             insert_content="\tc = 3",
             auto_indent=False,
@@ -243,7 +243,7 @@ class TestLineBasedInsertion:
         f.write_text("def my_func():\n\n\n")
 
         res = patch_file(
-            target_file="func_colon.py",
+            target_file=str(tmp_path / "func_colon.py"),
             insert_line=2,
             insert_content="return True",
             auto_indent=True,
@@ -261,7 +261,7 @@ class TestLineBasedInsertion:
         f.write_text("line 1\nline 2\n")
 
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=100,
             insert_content="# Clamped footer",
             auto_indent=True,
@@ -279,7 +279,7 @@ class TestLineBasedInsertion:
         f.write_text("class Calculator:\n    def add(self, a, b):\n        return a + b\n")
 
         res = patch_file(
-            target_file="dummy_test.py",
+            target_file=str(tmp_path / "dummy_test.py"),
             insert_line=-1,
             insert_content="# Footer comment",
             auto_indent=True,
@@ -298,7 +298,7 @@ class TestLineBasedInsertion:
         f.write_text("def foo():\n    pass\n")
 
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             insert_line=2,
             insert_content="    \"\"\"Pre-indented docstring.\"\"\"",
             auto_indent=True,
@@ -321,7 +321,7 @@ class TestLineBasedInsertion:
         f.write_text(code)
 
         res = patch_file(
-            target_file="sorter.ts",
+            target_file=str(tmp_path / "sorter.ts"),
             search_content="        const firstIndex = 1;\n        let lastIndex = 2;",
             replace_content="        // deleted indices",
             dry_run=False,
@@ -342,7 +342,7 @@ class TestLineBasedInsertion:
         f.write_text("line 1\nline 2\nline 3\n")
 
         res = patch_file(
-            target_file="sample.py",
+            target_file=str(tmp_path / "sample.py"),
             replacements=[
                 {"insert_line": 2, "insert_content": "# inserted at line 2"},
                 {"search_content": "line 2", "replace_content": "modified line 2"},

@@ -44,7 +44,7 @@ def _make_nullable_properties(
 _PATCH_SLICE_PROPERTIES: dict[str, Any] = {
     "source_file": {
         "type": "string",
-        "description": "Workspace file path to read or slice instead of inline text.",
+        "description": "Absolute file path to read or slice instead of inline text.",
     },
     "source_start_line": {
         "type": "integer",
@@ -201,11 +201,11 @@ _FILE_LEVEL_EXTRAS: dict[str, Any] = {
 _WRITE_CORE_PROPERTIES: dict[str, Any] = {
     "target_file": {
         "type": "string",
-        "description": "Target file path to create or overwrite.",
+        "description": "Absolute target file path to create or overwrite (relative paths are rejected).",
     },
     "path": {
         "type": "string",
-        "description": "Alias for target_file.",
+        "description": "Alias for target_file (absolute path required).",
     },
     "code_content": {
         "type": "string",
@@ -238,11 +238,11 @@ _WRITE_BATCH_ITEM_SCHEMA: dict[str, Any] = {
                 "minimum": 0,
                 "description": _INDEX_PROP_DESC,
             },
-            "target_file": {"type": "string"},
-            "path": {"type": "string"},
+            "target_file": {"type": "string", "description": "Absolute target file path."},
+            "path": {"type": "string", "description": "Alias for target_file (absolute path required)."},
             "code_content": {"type": "string"},
             "content": {"type": "string"},
-            "source_file": {"type": "string"},
+            "source_file": {"type": "string", "description": "Absolute source file path."},
             "allow_overwrite": {"type": "boolean", "default": False},
             "overwrite": {"type": "boolean", "default": False},
         },
@@ -266,8 +266,8 @@ _PATCH_BATCH_ITEM_SCHEMA: dict[str, Any] = {
                 "minimum": 0,
                 "description": _INDEX_PROP_DESC,
             },
-            "target_file": {"type": "string"},
-            "path": {"type": "string"},
+            "target_file": {"type": "string", "description": "Absolute target file path."},
+            "path": {"type": "string", "description": "Alias for target_file (absolute path required)."},
             "action": {
                 "type": "string",
                 "enum": ["patch", "write", "delete"],
@@ -321,17 +321,17 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
     patch_file_properties: dict[str, Any] = {
         "target_file": {
             "type": "string",
-            "description": "Target file path (absolute or workspace-relative).",
+            "description": "Absolute target file path (relative paths are rejected).",
         },
         "target_files": {
             "type": "array",
             "items": {"type": "string"},
             "minItems": 1,
-            "description": "Target file paths sharing top-level edit fields.",
+            "description": "Absolute target file paths sharing top-level edit fields.",
         },
         "target_glob": {
             "type": "string",
-            "description": "Workspace-relative glob pattern (e.g. 'src/**/*.ts') sharing top-level edit fields.",
+            "description": "Absolute glob pattern (e.g. 'D:/repo/src/**/*.ts' or '/repo/src/**/*.ts') sharing top-level edit fields.",
         },
         **copy.deepcopy(_PATCH_OP_PROPERTIES),
         **copy.deepcopy(_PATCH_SLICE_PROPERTIES),
@@ -386,8 +386,8 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
             name="patch_file",
             description=(
                 "Edit one file, broadcast across target_files/target_glob, or run mixed atomic patch/write/delete "
-                "batches via 'files'. Supports exact match, symbol_name, guarded line range, unified diff, "
-                "expected_occurrences, and source_file slice payloads. "
+                "batches via 'files'. All file paths and globs MUST be absolute. Supports exact match, symbol_name, "
+                "guarded line range, unified diff, expected_occurrences, and source_file slice payloads. "
                 "On failure, pass returned run_id as retry_run_id with changed fields only."
             ),
             inputSchema={
@@ -406,9 +406,9 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
         Tool(
             name="write_file",
             description=(
-                "Create or overwrite a file from 'code_content' ('content') or workspace 'source_file' (whole-file copy/move with delete_source, "
+                "Create or overwrite a file from 'code_content' ('content') or 'source_file' (whole-file copy/move with delete_source, "
                 "line/symbol slice with cut_source, or binary copy), or create atomic batches of files via 'files'. "
-                "For localized edits to existing code files, use patch_file instead. "
+                "All file paths MUST be absolute. For localized edits to existing code files, use patch_file instead. "
                 "On failure, pass returned run_id as retry_run_id with changed fields only."
             ),
             inputSchema={
@@ -483,7 +483,7 @@ def get_tool_schemas(expose_bypass: bool = False, show_legacy: bool = False) -> 
                                 "properties": {
                                     "target_file": {
                                         "type": "string",
-                                        "description": "Absolute (any file) or relative (active workspace) path. Forward slashes (/) recommended.",
+                                        "description": "Absolute target file path (relative paths are rejected). Forward slashes (/) recommended.",
                                     },
                                     "patch_content": {
                                         "type": "string",

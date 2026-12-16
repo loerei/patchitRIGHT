@@ -188,14 +188,14 @@ def test_execute_apply_last_dry_run_validation():
         assert data["success"] is True
 
 
-def test_execute_batch_patch_files_validation():
+def test_execute_batch_patch_files_validation(tmp_path):
     """_execute_batch_patch_files validates patches parameter."""
     res1 = _execute_batch_patch_files({})
     assert res1.isError is True
     assert "Error: patches array is required for batch_patch_files." in res1.content[0].text
 
     with patch("patchitright_mcp.server.batch_patch_files", return_value={"success": True}) as mock_batch:
-        res2 = _execute_batch_patch_files({"patches": [{"target_file": "a.txt", "patch_content": "@@ -1 +1 @@"}]})
+        res2 = _execute_batch_patch_files({"patches": [{"target_file": str(tmp_path / "a.txt"), "patch_content": "@@ -1 +1 @@"}]})
         mock_batch.assert_called_once()
         assert res2.isError is False
         data = json.loads(res2.content[0].text)
@@ -212,7 +212,7 @@ def test_execute_patch_file_validation(tmp_path):
 
     # 2. Symbol scope full/body missing symbol_name or replace_content/source_file
     res2 = _execute_patch_file({
-        "target_file": "foo.py",
+        "target_file": str(tmp_path / "foo.py"),
         "symbol_scope": "full",
         "replace_content": "def bar(): pass"
     })
@@ -221,7 +221,7 @@ def test_execute_patch_file_validation(tmp_path):
 
     # 3. Missing replacement directives
     res3 = _execute_patch_file({
-        "target_file": "foo.py",
+        "target_file": str(tmp_path / "foo.py"),
         "symbol_scope": "boundary"
     })
     assert res3.isError is True

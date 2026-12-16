@@ -9,11 +9,12 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 
 ## Guides
 
-1. Use `patch_file` for localized edits to existing files and `write_file` to create, copy/move/slice (`source_file`), or intentionally overwrite files. Both validate syntax before writing.
-2. Insert code at line: `insert_line` inserts directly **ABOVE** line N (`1` = top of file, `-1` = EOF).
-3. If file context is stale or missing (unread file or truncated context), re-read `target_file` before patching.
-4. `did_you_mean=true` applies fuzzy matching when similarity >= 80%; if triggered, re-read `target_file` to verify exact state.
-5. **Retry failed calls without resending payloads**: Every failed `patch_file` or `write_file` call returns `run_id` (plus 0-based `file_index` / `replacement_index` on batch or multi-hunk errors). Pass `"retry_run_id": "<run_id>"` with only changed fields, `null` to clear a stashed field, or 0-based `"index"` inside `files` / `replacements`.
+1. **Always pass absolute paths**: Every `target_file`, `path`, `target_files[]`, `source_file`, `target_glob`, and `files[]` path MUST be absolute (e.g. `D:/repo/src/user.ts` or `/repo/src/user.ts`). Relative paths are rejected with a `run_id` for `retry_run_id`.
+2. Use `patch_file` for localized edits to existing files and `write_file` to create, copy/move/slice (`source_file`), or intentionally overwrite files. Both validate syntax before writing.
+3. Insert code at line: `insert_line` inserts directly **ABOVE** line N (`1` = top of file, `-1` = EOF).
+4. If file context is stale or missing (unread file or truncated context), re-read `target_file` before patching.
+5. `did_you_mean=true` applies fuzzy matching when similarity >= 80%; if triggered, re-read `target_file` to verify exact state.
+6. **Retry failed calls without resending payloads**: Every failed `patch_file` or `write_file` call returns `run_id` (plus 0-based `file_index` / `replacement_index` on batch or multi-hunk errors). Pass `"retry_run_id": "<run_id>"` with only changed fields, `null` to clear a stashed field, or 0-based `"index"` inside `files` / `replacements`.
 
 ## Parameters
 
@@ -40,7 +41,7 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 ### 1. Multiple changes on one file, do this instead of multiple calls on the same file
 ```json
 {{
-  "target_file": "src/user.ts",
+  "target_file": "/repo/src/user.ts",
   "replacements": [
     {{ "search_content": "import {{ getA }} from './a.js';", "replace_content": "import {{ getA, getB }} from './a.js';" }},
     {{ "search_content": "export function run() {{\\n  return getA();\\n}}", "replace_content": "export function run() {{\\n  return getB();\\n}}" }}
@@ -51,7 +52,7 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 ### 2. Search with symbol instead of `search_content`
 ```json
 {{
-  "target_file": "src/auth.ts",
+  "target_file": "/repo/src/auth.ts",
   "symbol_name": "validateSession",
   "symbol_scope": "body",
   "replace_content": "  const session = await auth.get(id);\\n  if (!session) throw new Error('Unauthorized');\\n  return session.user;"
@@ -63,8 +64,8 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 // Extract lines 74-420 of research.md into guard.ts without regenerating text:
 {{
   "tool": "write_file",
-  "target_file": "src/guard.ts",
-  "source_file": "research.md",
+  "target_file": "/repo/src/guard.ts",
+  "source_file": "/repo/research.md",
   "source_start_line": 74,
   "source_end_line": 420,
   "source_start_anchor": "export function checkGuard"
@@ -75,10 +76,10 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 // Replace old symbol in update.ts with lines 740-960 from research.md:
 {{
   "tool": "patch_file",
-  "target_file": "src/update.ts",
+  "target_file": "/repo/src/update.ts",
   "symbol_name": "updateRecord",
   "symbol_scope": "full",
-  "source_file": "research.md",
+  "source_file": "/repo/research.md",
   "source_start_line": 740,
   "source_end_line": 960
 }}
@@ -87,7 +88,7 @@ def generate_patchitright_guide(version: str, file_type: str | list[str] = "gene
 ### 4. Broadcast a change across many files with strict or opt-in skip
 ```json
 {{
-  "target_glob": "src/**/*.ts",
+  "target_glob": "/repo/src/**/*.ts",
   "search_content": "legacyHelper(",
   "replace_content": "modernHelper(",
   "expected_occurrences": 1,

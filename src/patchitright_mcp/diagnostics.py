@@ -59,18 +59,22 @@ def _attach_engine_flags(res: dict, pf: dict) -> dict:
 
 def _handle_patch_file_value_error(e: ValueError, target_file: str) -> dict:
     """Translate ValueError into structured diagnostic response payload."""
-    if str(e) == "fatal_context_mismatch":
+    msg = str(e)
+    if msg.startswith("absolute_path_required:"):
+        raw_path = msg.split(":", 1)[1]
+        return _create_error_response(
+            f"Error: Absolute path required (got '{raw_path}'). Pass a full path.",
+            target_file=target_file,
+        )
+    if msg == "fatal_context_mismatch":
         cwd = Path.cwd().resolve()
         return _create_error_response(
             "fatal_context_mismatch",
             target_file=target_file,
             detail=(
                 f"[FATAL CONTEXT MISMATCH]\n"
-                f"Relative path '{target_file}' resolves outside the active MCP workspace '{cwd}'.\n\n"
-                "Relative paths are restricted to the active workspace to prevent cross-repo drift.\n"
-                "To fix:\n"
-                "1. Use an absolute path to target a file outside the current workspace.\n"
-                "2. Or ensure the terminal shell is CD'ed to the correct repository.\n"
+                f"Path '{target_file}' contains disallowed parent traversal outside the active MCP workspace '{cwd}'.\n\n"
+                "Pass a canonical absolute path without '..' segments.\n"
             ),
         )
     res = _create_error_response(str(e), target_file=target_file)

@@ -42,7 +42,7 @@ class TestPatchCore:
         app_file.write_text("line 1\nline 2\nline 3\n")
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=True
@@ -64,7 +64,7 @@ class TestPatchCore:
         app_file.write_text("line 1\nline 2\nline 3\n")
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=False
@@ -86,7 +86,7 @@ class TestPatchCore:
 
         # Wrong folder filter
         res = patch_file(
-            target_file="src/app.py",
+            target_file=str(tmp_path / 'src/app.py'),
             search_content="test",
             replace_content="best",
             folder_filter="tests",
@@ -96,7 +96,7 @@ class TestPatchCore:
 
         # Correct folder filter
         res = patch_file(
-            target_file="src/app.py",
+            target_file=str(tmp_path / 'src/app.py'),
             search_content="test",
             replace_content="best",
             folder_filter="src",
@@ -106,7 +106,7 @@ class TestPatchCore:
 
         # Wrong file filter
         res = patch_file(
-            target_file="src/app.py",
+            target_file=str(tmp_path / 'src/app.py'),
             search_content="test",
             replace_content="best",
             file_filter="test",
@@ -116,7 +116,7 @@ class TestPatchCore:
 
         # Correct file filter
         res = patch_file(
-            target_file="src/app.py",
+            target_file=str(tmp_path / 'src/app.py'),
             search_content="test",
             replace_content="best",
             file_filter="app",
@@ -133,7 +133,7 @@ class TestPatchCore:
 
         # Numeric line_filter matches actual line
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified",
             line_filter=2,
@@ -143,7 +143,7 @@ class TestPatchCore:
 
         # Numeric line_filter mismatch
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified",
             line_filter=3,
@@ -153,7 +153,7 @@ class TestPatchCore:
 
         # String line_filter match
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified",
             line_filter="line 2",
@@ -163,7 +163,7 @@ class TestPatchCore:
 
         # String line_filter mismatch
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified",
             line_filter="unrelated",
@@ -180,7 +180,7 @@ class TestPatchCore:
 
         # Default is False
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="dup",
             replace_content="new",
             allow_multiple=False,
@@ -190,7 +190,7 @@ class TestPatchCore:
 
         # Explicit True
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="dup",
             replace_content="new",
             allow_multiple=True,
@@ -208,7 +208,7 @@ class TestPatchCore:
 
         # Scope lines 1-2 only (contains 2 occurrences)
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="dup",
             replace_content="new",
             start_line=1,
@@ -237,7 +237,7 @@ class TestPatchCore:
         
         # Call patch_file with symbol_name boundary (restricts to target_func, lines 1-3)
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="dup",
             replace_content="new",
             symbol_name="target_func",
@@ -299,7 +299,7 @@ class TestPatchCore:
         )
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             patch_content=patch,
             dry_run=False
         )
@@ -328,7 +328,7 @@ class TestPatchCore:
         )
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             patch_content=patch,
             dry_run=False
         )
@@ -354,7 +354,7 @@ class TestPatchCore:
         )
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             patch_content=patch,
             dry_run=True
         )
@@ -371,7 +371,7 @@ class TestPatchCore:
 
         # Call with redundant separators and mixed slashes
         res = patch_file(
-            target_file=".\\\\//\\\\app.py",
+            target_file=str(tmp_path / '.\\\\//\\\\app.py'),
             search_content="line 2",
             replace_content="modified",
             dry_run=False
@@ -492,7 +492,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="function foo() { return 2; }",
             symbol_name="foo",
             symbol_scope="full",
@@ -509,7 +509,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  return a * b;",
             symbol_name="foo",
             symbol_scope="body",
@@ -528,7 +528,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  return x + 2;",
             symbol_name="fn",
             symbol_scope="body",
@@ -546,7 +546,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="x + 2",
             symbol_name="fn",
             symbol_scope="body",
@@ -564,7 +564,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="    return 42;",
             symbol_name="method",
             symbol_scope="body",
@@ -582,7 +582,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="    return 100;",
             symbol_name="val",  # targets getter usually depending on index
             symbol_scope="body",
@@ -598,7 +598,7 @@ class TestSymbolScopeCore:
 
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  await doSomethingElse();",
             symbol_name="gen",
             symbol_scope="body",
@@ -615,7 +615,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  return b;",
             symbol_name="foo",
             symbol_scope="body",
@@ -632,7 +632,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.ts",
+            target_file=str(tmp_path / 'app.ts'),
             replace_content="  return { r: 'new' };",
             symbol_name="foo",
             symbol_scope="body",
@@ -649,7 +649,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.ts",
+            target_file=str(tmp_path / 'app.ts'),
             replace_content="  return 'overloaded';",
             symbol_name="f",
             symbol_scope="body",
@@ -667,7 +667,7 @@ class TestSymbolScopeCore:
 
         # Classic replacement inside symbol boundary: scope="boundary" is default
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             search_content="return 1;",
             replace_content="return 2;",
             symbol_name="foo",
@@ -684,7 +684,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  return 2;",
             symbol_name="foo",
             symbol_scope="body",
@@ -703,7 +703,7 @@ class TestSymbolScopeCore:
         app_file.write_text("function foo() { return 1; }")
         
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="return 2;",
             symbol_scope="body",
             dry_run=False
@@ -719,7 +719,7 @@ class TestSymbolScopeCore:
 
         # Calling with search_content and no scope (defaults to boundary)
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             search_content="return 1;",
             replace_content="return 3;",
             symbol_name="foo",
@@ -736,7 +736,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content=" return a * b; ",
             symbol_name="add",
             symbol_scope="body",
@@ -754,7 +754,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="return 2",
             symbol_name="f",
             symbol_scope="body",
@@ -772,7 +772,7 @@ class TestSymbolScopeCore:
 
         with patch("patchitright_mcp.body_parser._try_tree_sitter", side_effect=ImportError):
             res = patch_file(
-                target_file="app.js",
+                target_file=str(tmp_path / 'app.js'),
                 replace_content="  return 999;",
                 symbol_name="foo",
                 symbol_scope="body",
@@ -790,7 +790,7 @@ class TestSymbolScopeCore:
 
         with patch("patchitright_mcp.body_parser._try_tree_sitter", side_effect=ImportError):
             res = patch_file(
-                target_file="app.tsx",
+                target_file=str(tmp_path / 'app.tsx'),
                 replace_content="  return <span />;",
                 symbol_name="foo",
                 symbol_scope="body",
@@ -811,7 +811,7 @@ class TestSymbolScopeCore:
 
         # replace content is 0-indented
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="const b = 2;\nreturn b;",
             symbol_name="foo",
             symbol_scope="body",
@@ -830,7 +830,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="return 2;",  # 0 indent
             symbol_name="foo",
             symbol_scope="body",
@@ -851,7 +851,7 @@ class TestSymbolScopeCore:
 
         with patch("patchitright_mcp.body_parser.MAX_LINES_FOR_TREESITTER", 5):
             res = patch_file(
-                target_file="app.js",
+                target_file=str(tmp_path / 'app.js'),
                 replace_content="  return 2;",
                 symbol_name="foo",
                 symbol_scope="body",
@@ -868,7 +868,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="const a = 1;\nreturn a;",
             symbol_name="foo",
             symbol_scope="body",
@@ -888,7 +888,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  return 2;",
             symbol_name="foo",
             symbol_scope="body",
@@ -907,7 +907,7 @@ class TestSymbolScopeCore:
 
         # Replaced content has NO leading/trailing newline
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  console.log('new');",
             symbol_name="foo",
             symbol_scope="body",
@@ -927,7 +927,7 @@ class TestSymbolScopeCore:
         
 
         res = patch_file(
-            target_file="app.js",
+            target_file=str(tmp_path / 'app.js'),
             replace_content="  return 2;",
             symbol_name="foo",
             symbol_scope="body",
@@ -946,7 +946,7 @@ class TestSymbolScopeCore:
 
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             replace_content="    return a * b",
             symbol_name="foo",
             symbol_scope="body",
@@ -964,7 +964,7 @@ class TestSymbolScopeCore:
 
 
         res = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             replace_content="def foo(a, b):\n    return a * b",
             symbol_name="foo",
             symbol_scope="full",
@@ -989,7 +989,7 @@ class TestSymbolScopeCore:
         )
 
         res = patch_file(
-            target_file="new_doc.py",
+            target_file=str(tmp_path / 'new_doc.py'),
             patch_content=patch_content,
             dry_run=False
         )
@@ -1007,12 +1007,12 @@ class TestSymbolScopeCore:
 
         # Dry run
         res_dry = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=True
         )
-        assert res_dry["target_file"] == "app.py"
+        assert res_dry["target_file"] == str(app_file)
         assert res_dry["diff_content"] is not None
         assert "modified line 2" in res_dry["diff_content"]
         assert "relocated_range" not in res_dry
@@ -1022,13 +1022,13 @@ class TestSymbolScopeCore:
 
         # Live run
         res_live = patch_file(
-            target_file="app.py",
+            target_file=str(tmp_path / 'app.py'),
             search_content="line 2",
             replace_content="modified line 2",
             dry_run=False
         )
         assert res_live["success"] is True
-        assert res_live["target_file"] == "app.py"
+        assert res_live["target_file"] == str(app_file)
         assert "dryRun" not in res_live
         assert "diff_content" not in res_live
         assert "relocated_range" not in res_live
@@ -1045,7 +1045,7 @@ class TestSymbolScopeCore:
         app_file.write_text("def add(a, b):\n    return a + b\n")
 
         res = patch_file(
-            target_file="calc.py",
+            target_file=str(tmp_path / 'calc.py'),
             replacements=[
                 {"search_content": "return a + b", "replace_content": "return a +"}
             ],

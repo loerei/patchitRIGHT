@@ -33,7 +33,7 @@ from .tx_executor import (
     generate_diff,
 )
 from .validators import SyntaxValidationError, ValidationService
-from .workspace import Workspace, resolve_transaction_root
+from .workspace import Workspace, is_absolute_path, resolve_transaction_root
 
 __all__ = [
     "apply_last_dry_run",
@@ -138,42 +138,75 @@ def _read_file_and_check_filters(
     return snapshot.content, snapshot.exists, snapshot.raw_bytes, None
 
 
+def _split_absolute_glob(norm_pattern: str) -> tuple[Path, str]:
+    """Split an absolute glob pattern into its static root path and relative glob tail."""
+    parts = Path(norm_pattern).parts
+    wildcard_idx = len(parts)
+    for idx, part in enumerate(parts):
+        if any(ch in part for ch in ("*", "?", "[")):
+            wildcard_idx = idx
+            break
+    root = Path(*parts[:wildcard_idx])
+    tail = "/".join(parts[wildcard_idx:]) if wildcard_idx < len(parts) else ""
+    return root, tail
+
+
 def _resolve_target_glob(pattern: str, workspace: Workspace, cwd: Path) -> tuple[list[str], Optional[dict]]:
-    """Deterministically resolve a workspace-relative glob pattern into file paths."""
+    """Deterministically resolve an absolute glob pattern into absolute file paths."""
+    _ = cwd
     if not isinstance(pattern, str) or not pattern.strip():
-        return [], _create_error_response("Error: 'target_glob' must be a non-empty relative glob pattern.")
+        return [], _create_error_response("Error: 'target_glob' must be a non-empty absolute glob pattern.")
 
     norm_pattern = pattern.replace("\\", "/").strip()
-    if Path(norm_pattern).is_absolute():
-        return [], _create_error_response("Error: 'target_glob' must be relative to the current workspace.")
+    if ".." in Path(norm_pattern).parts:
+        return [], _handle_patch_file_value_error(ValueError("fatal_context_mismatch"), pattern)
+    if not is_absolute_path(norm_pattern):
+        return [], _create_error_response(
+            f"Error: Absolute path required for 'target_glob' (got '{pattern}'). Pass an absolute glob pattern."
+        )
 
-    explicit_includes = set(Path(norm_pattern).parts) & _DEFAULT_GLOB_EXCLUDES
+    root, tail = _split_absolute_glob(norm_pattern)
+    if tail:
+        if root == root.parent:
+            return [], _create_error_response(
+                "Error: 'target_glob' cannot search from filesystem root; specify a directory prefix."
+            )
+        if not root.exists() or not root.is_dir():
+            return [], _create_error_response(f"Error: target_glob '{pattern}' matched zero files.")
+        base_root = root.resolve()
+        explicit_includes = set(Path(tail).parts) & _DEFAULT_GLOB_EXCLUDES
+        try:
+            candidates = sorted(base_root.glob(tail))
+        except Exception as e:
+            return [], _create_error_response(f"Error: Invalid target_glob '{pattern}': {e}")
+    else:
+        if not root.exists() or not root.is_file():
+            return [], _create_error_response(f"Error: target_glob '{pattern}' matched zero files.")
+        base_root = root.parent.resolve()
+        explicit_includes = set()
+        candidates = [root]
+
     excludes = _DEFAULT_GLOB_EXCLUDES - explicit_includes
 
     matched: list[str] = []
     seen: set[str] = set()
-    try:
-        candidates = sorted(cwd.glob(norm_pattern))
-    except Exception as e:
-        return [], _create_error_response(f"Error: Invalid target_glob '{pattern}': {e}")
-
     for candidate in candidates:
         if not candidate.is_file():
             continue
         try:
             safe_path = workspace.resolve_safe_path(str(candidate))
-            rel_path = safe_path.relative_to(cwd)
+            rel_path = safe_path.relative_to(base_root)
         except ValueError as e:
             return [], _handle_patch_file_value_error(e, pattern)
 
         if any(part in excludes for part in rel_path.parts[:-1]):
             continue
 
-        rel_str = os.path.normpath(str(rel_path))
-        rel_key = os.path.normcase(rel_str)
-        if rel_key not in seen:
-            seen.add(rel_key)
-            matched.append(rel_str)
+        abs_str = os.path.normpath(str(safe_path))
+        abs_key = os.path.normcase(abs_str)
+        if abs_key not in seen:
+            seen.add(abs_key)
+            matched.append(abs_str)
 
     if not matched:
         return [], _create_error_response(f"Error: target_glob '{pattern}' matched zero files.")
