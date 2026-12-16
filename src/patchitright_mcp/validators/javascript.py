@@ -166,7 +166,13 @@ class JsTsValidator(BaseValidator):
                 shell=False,
             )
             log_step(f"JsTsValidator.lint: check completed with code={process.returncode}")
-            output = process.stderr or process.stdout
+            if mode == "format" and process.returncode == 0:
+                if not (process.stderr or "").strip():
+                    log_step("JsTsValidator.lint: format completed cleanly, returning 0 warnings")
+                    return []
+                output = process.stderr
+            else:
+                output = process.stderr if (process.stderr or "").strip() else process.stdout
             warnings = []
             display_name = Path(filename).name if filename else "stdin"
             if output:

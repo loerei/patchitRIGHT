@@ -1095,5 +1095,48 @@ def test_js_ts_validator_get_biome_command_override_tiers_and_project_root_dedup
         assert mock_run.call_args.kwargs["cwd"] == tmp_path.resolve()
 
 
+def test_js_ts_lint_format_mode_state_matrix():
+    val = JsTsValidator()
+    code = "const x = 1;\n"
+
+    with patch("shutil.which", return_value="/usr/bin/biome"), patch("subprocess.run") as mock_run:
+        # 1. rc=0 with formatted source on stdout and empty / None / whitespace stderr -> []
+        for stderr_val in ("", None, "   \n"):
+            mock_run.return_value = MagicMock(
+                returncode=0,
+                stdout="const x = 1;\n",
+                stderr=stderr_val,
+            )
+            assert val.lint(code, "app.ts", ignore_codesmell=True) == []
+
+        # 2. rc=0 with non-empty stderr -> stderr preserved with <stdin> normalized, stdout ignored
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout="const x = 1;\n",
+            stderr="<stdin>:1:1 format warning\n",
+        )
+        assert val.lint(code, "app.ts", ignore_codesmell=True) == ["app.ts:1:1 format warning"]
+
+        # 3a. rc=1 with diagnostic on stderr
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stdout="",
+            stderr="<stdin>:1:1 Formatter would have printed...\n",
+        )
+        warnings_stderr = val.lint(code, "app.ts", ignore_codesmell=True)
+        assert warnings_stderr == ["app.ts:1:1 Formatter would have printed..."]
+
+        # 3b. rc=1 with diagnostic on stdout and empty or whitespace-only stderr
+        for stderr_val in ("", "  \n"):
+            mock_run.return_value = MagicMock(
+                returncode=1,
+                stdout="<stdin>:1:1 Formatter would have printed...\n",
+                stderr=stderr_val,
+            )
+            warnings_stdout = val.lint(code, "app.ts", ignore_codesmell=True)
+            assert warnings_stdout == ["app.ts:1:1 Formatter would have printed..."]
+
+
+
 
 
