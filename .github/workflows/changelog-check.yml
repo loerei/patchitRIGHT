@@ -1,0 +1,53 @@
+name: Changelog Check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  changelog-fragment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check changelog fragment requirement
+        env:
+          HAS_SKIP_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'skip-changelog') }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$HAS_SKIP_LABEL" = "true" ]; then
+            echo "Skipping changelog check: 'skip-changelog' label is present."
+            exit 0
+          fi
+
+          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          NEEDS_FRAGMENT=false
+          HAS_FRAGMENT=false
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              src/*|pyproject.toml)
+                NEEDS_FRAGMENT=true
+                ;;
+              .changes/*.md)
+                if [ "$(basename "$file")" != "README.md" ]; then
+                  HAS_FRAGMENT=true
+                fi
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          if [ "$NEEDS_FRAGMENT" = "true" ] && [ "$HAS_FRAGMENT" = "false" ]; then
+            echo "::error::PR modifies src/ or pyproject.toml without a .changes/<slug>.md fragment (or 'skip-changelog' label)."
+            exit 1
+          fi
+
+          if [ "$HAS_FRAGMENT" = "true" ]; then
+            python3 scripts/release.py --validate-fragments
+          fi
