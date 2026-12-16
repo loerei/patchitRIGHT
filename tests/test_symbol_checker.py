@@ -1025,3 +1025,180 @@ def test_detect_net_omitted_symbols_broken_python_indented_fallback():
     assert len(warnings) == 1
     assert "Symbol Omission Alert: 'omitted_val'" in warnings[0]
     assert all("'kept_val'" not in w for w in warnings)
+
+
+def test_detect_net_omitted_symbols_py_seam_and_after_tree_legb():
+    factory_calls = 0
+
+    def counting_factory() -> set[str]:
+        nonlocal factory_calls
+        factory_calls += 1
+        return {"helper_val"}
+
+    # 1. Valid .py with original_content: 0 factory calls, pre-existing unbound suppressed, real omission detected
+    orig_valid = (
+        "def run():\n"
+        "    helper_val = 10\n"
+        "    return helper_val + already_unbound\n"
+    )
+    patched_valid = (
+        "def run():\n"
+        "    return helper_val + already_unbound\n"
+    )
+    warnings = detect_net_omitted_symbols(
+        patched_content=patched_valid,
+        deleted_symbols=None,
+        filename="mod.py",
+        original_content=orig_valid,
+        deleted_symbols_factory=counting_factory,
+    )
+    assert factory_calls == 0
+    assert len(warnings) == 1
+    assert "Symbol Omission Alert: 'helper_val'" in warnings[0]
+    assert all("already_unbound" not in w for w in warnings)
+
+    # 2. Broken original_content + clean multi-scope patched: factory called once, after_tree LEGB detects unbound in func_a
+    orig_broken = "def broken(:\n    helper_val = 1\n"
+    patched_multiscope = (
+        "def func_a():\n"
+        "    return helper_val\n"
+        "\n"
+        "def func_b():\n"
+        "    helper_val = 2\n"
+        "    return helper_val\n"
+    )
+    warnings_legb = detect_net_omitted_symbols(
+        patched_content=patched_multiscope,
+        deleted_symbols=None,
+        filename="mod.py",
+        original_content=orig_broken,
+        deleted_symbols_factory=counting_factory,
+    )
+    assert factory_calls == 1
+    assert len(warnings_legb) == 1
+    assert "Symbol Omission Alert: 'helper_val'" in warnings_legb[0]
+
+    # 3. Direct JS/TS call with deleted_symbols=None and counting factory
+    ts_factory_calls = 0
+
+    def ts_counting_factory() -> set[str]:
+        nonlocal ts_factory_calls
+        ts_factory_calls += 1
+        return {"helperVal"}
+
+    ts_warnings = detect_net_omitted_symbols(
+        patched_content="console.log(helperVal);\n",
+        deleted_symbols=None,
+        filename="app.ts",
+        original_content="const helperVal = 1;\nconsole.log(helperVal);\n",
+        deleted_symbols_factory=ts_counting_factory,
+    )
+    assert ts_factory_calls == 1
+    assert any("Symbol Omission Alert: 'helperVal'" in w for w in ts_warnings)
+
+
+def test_detect_net_omitted_symbols_size_limits_zero_ast_parse(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    real_parse = symbol_checker.ast.parse
+    parse_calls = 0
+
+    def spy_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker.ast, "parse", spy_parse)
+
+    too_many_lines = "x = 1\n" * (symbol_checker.MAX_FILE_LINES + 1)
+    too_many_bytes_ascii = "a = 1  # " + ("x" * symbol_checker.MAX_FILE_BYTES) + "\n"
+    # Non-ASCII: len(text) <= MAX_FILE_BYTES, but UTF-8 byte length > MAX_FILE_BYTES (3 bytes per char)
+    non_ascii_len = (symbol_checker.MAX_FILE_BYTES // 3) + 10
+    too_many_bytes_utf8 = "# " + ("中" * non_ascii_len) + "\n"
+    assert len(too_many_bytes_utf8) <= symbol_checker.MAX_FILE_BYTES
+    assert len(too_many_bytes_utf8.encode("utf-8")) > symbol_checker.MAX_FILE_BYTES
+
+    small_valid = "def run():\n    return helper_val\n"
+
+    for oversized in (too_many_lines, too_many_bytes_ascii, too_many_bytes_utf8):
+        assert (
+            detect_net_omitted_symbols(
+                patched_content=oversized,
+                deleted_symbols={"helper_val"},
+                filename="big.py",
+                original_content=small_valid,
+            )
+            == []
+        )
+        assert (
+            detect_net_omitted_symbols(
+                patched_content=small_valid,
+                deleted_symbols={"helper_val"},
+                filename="big.py",
+                original_content=oversized,
+            )
+            == []
+        )
+
+    assert parse_calls == 0
+
+
+def test_python_null_byte_value_error_symmetry_real_and_mocked(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    patched_multiscope = (
+        "def func_a():\n"
+        "    return helper_val\n"
+        "\n"
+        "def func_b():\n"
+        "    helper_val = 2\n"
+        "    return helper_val\n"
+    )
+
+    def _run_null_byte_assertions():
+        # 1. extract_declarations with null byte falls back cleanly
+        decls = extract_declarations("helper_val = 1\x00\n", "mod.py")
+        assert "helper_val" in decls
+
+        # 2. Broken original_content + removed_slices with \x00, clean multi-scope patched_content -> after_tree LEGB
+        w1 = detect_net_omitted_symbols(
+            patched_content=patched_multiscope,
+            deleted_symbols=None,
+            filename="mod.py",
+            original_content="helper_val = 1\x00\ndef func_a():\n    return helper_val\n",
+            removed_slices=["helper_val = 1\x00\n"],
+        )
+        assert len(w1) == 1
+        assert "Symbol Omission Alert: 'helper_val'" in w1[0]
+
+        # 3. Null byte inside patched_content itself (original_content=None) -> masked-reference fallback
+        w2 = detect_net_omitted_symbols(
+            patched_content="result = helper_val\n# \x00\n",
+            deleted_symbols={"helper_val"},
+            filename="mod.py",
+            original_content=None,
+        )
+        assert any("Symbol Omission Alert: 'helper_val'" in w for w in w2)
+
+        # 4. Null byte inside patched_content itself (with valid original_content) -> masked-reference fallback
+        w3 = detect_net_omitted_symbols(
+            patched_content="result = helper_val\n# \x00\n",
+            deleted_symbols={"helper_val"},
+            filename="mod.py",
+            original_content="helper_val = 1\nresult = helper_val\n",
+        )
+        assert any("Symbol Omission Alert: 'helper_val'" in w for w in w3)
+
+    # Pass A: real runtime behavior on current Python version
+    _run_null_byte_assertions()
+
+    # Pass B: version-independent Python 3.10 ValueError simulation
+    real_parse = symbol_checker.ast.parse
+
+    def py310_null_byte_parse(source, *args, **kwargs):
+        if isinstance(source, str) and "\x00" in source:
+            raise ValueError("source code string cannot contain null bytes")
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker.ast, "parse", py310_null_byte_parse)
+    _run_null_byte_assertions()

@@ -1,5 +1,6 @@
 import ast
 import builtins
+from collections.abc import Callable
 import keyword
 import os
 import re
@@ -56,6 +57,18 @@ def is_supported_file(filename: str) -> bool:
         return False
     ext = Path(filename).suffix.lower()
     return ext in SUPPORTED_EXTENSIONS
+
+
+def _exceeds_symbol_check_limits(text: str) -> bool:
+    """Checks MAX_FILE_BYTES / MAX_FILE_LINES bounds without splitlines() or ASCII UTF-8 copies."""
+    if len(text) > MAX_FILE_BYTES:
+        return True
+    line_count = text.count("\n") + (0 if not text or text.endswith("\n") else 1)
+    if line_count > MAX_FILE_LINES:
+        return True
+    if text.isascii():
+        return False
+    return len(text.encode("utf-8")) > MAX_FILE_BYTES
 
 _JS_TOKEN_RE = re.compile(r"//|/\*|['\"`]")
 _PY_TOKEN_RE = re.compile(
@@ -937,7 +950,7 @@ def _detect_python_omitted_symbols(norm_file: str, patched_content: str) -> list
     try:
         before_tree = ast.parse(norm_file)
         after_tree = ast.parse(patched_content)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return None
 
     unbound_before, bound_before, _ = _analyze_python_scopes(before_tree)
@@ -1014,28 +1027,63 @@ def detect_omitted_symbols(
 
 def detect_net_omitted_symbols(
     patched_content: str,
-    deleted_symbols: set[str],
-    filename: str
+    deleted_symbols: set[str] | None,
+    filename: str,
+    *,
+    original_content: str | None = None,
+    removed_slices: list[str] | None = None,
+    deleted_symbols_factory: Callable[[], set[str]] | None = None,
 ) -> list[str]:
     """
     Evaluates net symbol omissions across batch replacements on patched_content.
     """
-    if not is_supported_file(filename) or not deleted_symbols:
+    if not is_supported_file(filename):
+        return []
+    if (
+        original_content is None
+        and not deleted_symbols
+        and not removed_slices
+        and deleted_symbols_factory is None
+    ):
         return []
 
     norm_patched = normalize_lf(patched_content)
+    if _exceeds_symbol_check_limits(norm_patched):
+        return []
+
+    norm_original: str | None = None
+    if original_content is not None:
+        norm_original = normalize_lf(original_content)
+        if _exceeds_symbol_check_limits(norm_original):
+            return []
+
     ext = Path(filename).suffix.lower() if filename else ""
+    if ext == ".py" and norm_original is not None:
+        py_warnings = _detect_python_omitted_symbols(norm_original, norm_patched)
+        if py_warnings is not None:
+            return py_warnings
+
+    effective_deleted: set[str] = set(deleted_symbols) if deleted_symbols else set()
+    if removed_slices:
+        for code_slice in removed_slices:
+            if code_slice:
+                effective_deleted.update(extract_declarations(code_slice, filename))
+    if deleted_symbols_factory is not None:
+        effective_deleted.update(deleted_symbols_factory())
+    if not effective_deleted:
+        return []
+
     if ext == ".py":
         try:
             after_tree = ast.parse(norm_patched)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             after_tree = None
         if after_tree is not None:
             unbound_after, _, after_star = _analyze_python_scopes(after_tree)
             if after_star:
                 return []
             warnings = []
-            for symbol in sorted(deleted_symbols):
+            for symbol in sorted(effective_deleted):
                 if is_transient_symbol(symbol):
                     continue
                 ref_lines = sorted(unbound_after.get(symbol, ()))
@@ -1050,7 +1098,7 @@ def detect_net_omitted_symbols(
     if ext != ".py":
         patched_masked = mask_comments_and_strings(norm_patched, filename)
     retained_symbols = extract_declarations(norm_patched, filename, _masked_content=patched_masked)
-    omitted_symbols = deleted_symbols - retained_symbols
+    omitted_symbols = effective_deleted - retained_symbols
     if not omitted_symbols:
         return []
 
