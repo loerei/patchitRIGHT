@@ -147,6 +147,11 @@ class ValidationService:
 
     def lint_file(self, filename: str, content: str, ignored_categories: set[str] | None = None) -> list[str]:
         """Runs the corresponding linter and returns standardized warning strings."""
+        from ..retry_stash import is_current_op_cancelled
+
+        if is_current_op_cancelled():
+            return []
+
         if ignored_categories is None:
             ignored_categories = self.parse_ignored_categories()
 

@@ -1357,6 +1357,29 @@ def test_jsts_validator_reuses_thread_local_treesitter_parser(monkeypatch):
     assert spy.call_count == 1
 
 
+def test_validation_service_lint_file_short_circuits_when_cancelled():
+    from patchitright_mcp.retry_stash import set_current_cancel_event
+
+    ev = threading.Event()
+    ev.set()
+    service = ValidationService()
+
+    try:
+        set_current_cancel_event(ev)
+        with (
+            patch("subprocess.run") as mock_run,
+            patch.object(PythonValidator, "lint") as mock_py_lint,
+            patch.object(JsTsValidator, "lint") as mock_js_lint,
+        ):
+            assert service.lint_file("app.py", "import os\n") == []
+            assert service.lint_file("app.ts", "const x = 1;\n") == []
+            assert mock_run.call_count == 0
+            assert mock_py_lint.call_count == 0
+            assert mock_js_lint.call_count == 0
+    finally:
+        set_current_cancel_event(None)
+
+
 
 
 
