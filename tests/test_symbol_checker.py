@@ -1,3 +1,7 @@
+import ast
+import sys
+import pytest
+
 from patchitright_mcp.symbol_checker import (
     normalize_lf,
     mask_comments_and_strings,
@@ -1202,3 +1206,108 @@ def test_python_null_byte_value_error_symmetry_real_and_mocked(monkeypatch):
 
     monkeypatch.setattr(symbol_checker.ast, "parse", py310_null_byte_parse)
     _run_null_byte_assertions()
+
+
+def test_analyze_python_scopes_hoisted_constants_and_legb_parity():
+    from patchitright_mcp import symbol_checker
+
+    assert symbol_checker._AST_TYPE_ALIAS is getattr(ast, "TypeAlias", None)
+    assert symbol_checker._AST_MATCH_CASE is getattr(ast, "match_case", None)
+
+    module_src = (
+        "MOD_CONST = 10\n"
+        "def init_global():\n"
+        "    global glob_state\n"
+        "    glob_state = MOD_CONST\n"
+        "def outer_fn(outer_arg):\n"
+        "    captured_val = outer_arg + 1\n"
+        "    def inner_fn():\n"
+        "        return captured_val + glob_state\n"
+        "    return inner_fn\n"
+        "class MyBox:\n"
+        "    cls_attr = 5\n"
+        "    cls_comp = [c_elem for c_elem in [cls_attr]]\n"
+        "    cls_lam = (lambda lv: lv + cls_attr)\n"
+        "    def method(self):\n"
+        "        return MOD_CONST + glob_state + cls_attr\n"
+        "pairs = [(row, col) for row in [[1, 2]] for col in row if col > 0 and ghost_guard]\n"
+        "def match_fn(subject):\n"
+        "    match subject:\n"
+        "        case [pat_head, *pat_rest]:\n"
+        "            return pat_head + len(pat_rest) + ghost_match\n"
+    )
+    tree = ast.parse(module_src)
+    unbound_refs, all_bound, has_star_import = symbol_checker._analyze_python_scopes(tree)
+
+    assert unbound_refs == {
+        "cls_attr": {13, 15},
+        "ghost_guard": {16},
+        "ghost_match": {20},
+    }
+    expected_bound = {
+        "MOD_CONST",
+        "init_global",
+        "glob_state",
+        "outer_fn",
+        "outer_arg",
+        "captured_val",
+        "inner_fn",
+        "MyBox",
+        "cls_attr",
+        "cls_comp",
+        "c_elem",
+        "cls_lam",
+        "lv",
+        "method",
+        "self",
+        "pairs",
+        "row",
+        "col",
+        "match_fn",
+        "subject",
+        "pat_head",
+        "pat_rest",
+    }
+    assert expected_bound <= all_bound
+    assert has_star_import is False
+
+    # Public detect_omitted_symbols on same module: deleting MOD_CONST or global binding emits alert
+    mod_slice = "MOD_CONST = 10\n"
+    m_start = module_src.find(mod_slice)
+    w_mod = detect_omitted_symbols(
+        file_content=module_src,
+        match_start=m_start,
+        match_end=m_start + len(mod_slice),
+        original_slice=mod_slice,
+        replace_content="# removed\n",
+        filename="legb.py",
+    )
+    assert any("Symbol Omission Alert: 'MOD_CONST'" in w for w in w_mod)
+
+    glob_slice = "    global glob_state\n    glob_state = MOD_CONST\n"
+    g_start = module_src.find(glob_slice)
+    w_glob = detect_omitted_symbols(
+        file_content=module_src,
+        match_start=g_start,
+        match_end=g_start + len(glob_slice),
+        original_slice=glob_slice,
+        replace_content="    pass\n",
+        filename="legb.py",
+    )
+    assert any("Symbol Omission Alert: 'glob_state'" in w for w in w_glob)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type params require Python 3.12+")
+def test_analyze_python_scopes_pep695_type_params():
+    from patchitright_mcp import symbol_checker
+
+    src = (
+        "type Alias = int\n"
+        "type Box[T] = list[T]\n"
+        "def generic_fn[T](x: T) -> T:\n"
+        "    return x\n"
+    )
+    unbound_refs, all_bound, has_star_import = symbol_checker._analyze_python_scopes(ast.parse(src))
+    assert "T" not in unbound_refs
+    assert {"Alias", "Box", "generic_fn"} <= all_bound
+    assert has_star_import is False

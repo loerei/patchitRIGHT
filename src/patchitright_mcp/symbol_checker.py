@@ -25,6 +25,9 @@ _PYTHON_BUILTINS = frozenset(dir(builtins)) | frozenset({
 })
 _PYTHON_KEYWORDS = frozenset(keyword.kwlist) | frozenset(getattr(keyword, "softkwlist", ()))
 _PYTHON_NON_DECLS = _PYTHON_BUILTINS | _PYTHON_KEYWORDS | frozenset({"self", "cls"})
+_AST_TYPE_ALIAS = getattr(ast, "TypeAlias", None)
+_AST_MATCH_CASE = getattr(ast, "match_case", None)
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
 
 DEFAULT_TRANSIENT_SYMBOLS = {
     "err", "val", "key", "id", "req", "res", "data", "item", "config", "buf", "str", "self", "cls"
@@ -762,7 +765,7 @@ def _collect_scope_bindings(
         if isinstance(node, ast.ExceptHandler):
             if node.name:
                 bindings.add(node.name)
-        elif hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+        elif _AST_TYPE_ALIAS is not None and isinstance(node, _AST_TYPE_ALIAS):
             if isinstance(node.name, ast.Name):
                 bindings.add(node.name.id)
             return
@@ -772,7 +775,7 @@ def _collect_scope_bindings(
             else:
                 bindings.add(node.id)
             return
-        elif hasattr(ast, "match_case") and isinstance(node, ast.match_case):
+        elif _AST_MATCH_CASE is not None and isinstance(node, _AST_MATCH_CASE):
             _collect_pattern_names(node.pattern)
             if node.guard is not None:
                 _walk(node.guard)
@@ -804,19 +807,17 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
     all_bound: set[str] = set(module_bindings)
     unbound_refs: dict[str, set[int]] = {}
 
-    def _record_load(name_node: ast.Name, visible: set[str]) -> None:
+    def _record_load(name_node: ast.Name, visible: set[str] | frozenset[str]) -> None:
         sym = name_node.id
         if sym in visible or sym in module_bindings or sym in _PYTHON_BUILTINS:
             return
         unbound_refs.setdefault(sym, set()).add(getattr(name_node, "lineno", 1))
 
-    def _type_param_names(node: ast.AST) -> set[str]:
-        names: set[str] = set()
-        for tp in getattr(node, "type_params", ()):
-            tp_name = getattr(tp, "name", None)
-            if isinstance(tp_name, str):
-                names.add(tp_name)
-        return names
+    def _type_param_names(node: ast.AST) -> set[str] | frozenset[str]:
+        tps = getattr(node, "type_params", ())
+        if not tps:
+            return _EMPTY_FROZENSET
+        return {tp.name for tp in tps if isinstance(getattr(tp, "name", None), str)}
 
     def _arg_names(args: ast.arguments) -> set[str]:
         names: set[str] = set()
@@ -831,7 +832,11 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                 names.add(arg.arg)
         return names
 
-    def _visit(node: ast.AST, visible: set[str], closure_visible: set[str]) -> None:
+    def _visit(
+        node: ast.AST,
+        visible: set[str] | frozenset[str],
+        closure_visible: set[str] | frozenset[str],
+    ) -> None:
         nonlocal has_star_import
         if isinstance(node, ast.Name):
             if isinstance(node.ctx, ast.Load):
@@ -842,7 +847,7 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             for dec in node.decorator_list:
                 _visit(dec, visible, closure_visible)
             tp_names = _type_param_names(node)
-            sig_visible = visible | tp_names
+            sig_visible = (visible | tp_names) if tp_names else visible
             for arg in (
                 list(getattr(node.args, "posonlyargs", ()))
                 + list(node.args.args)
@@ -863,9 +868,11 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             body_bindings, body_star = _collect_scope_bindings(node.body, module_bindings, is_module=False)
             if body_star:
                 has_star_import = True
-            local_bindings = body_bindings | _arg_names(node.args) | tp_names
+            local_bindings = body_bindings | _arg_names(node.args)
+            if tp_names:
+                local_bindings |= tp_names
             all_bound.update(local_bindings)
-            fn_visible = closure_visible | local_bindings
+            fn_visible = (closure_visible | local_bindings) if closure_visible else local_bindings
             for stmt in node.body:
                 _visit(stmt, fn_visible, fn_visible)
             return
@@ -874,7 +881,7 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             for dec in node.decorator_list:
                 _visit(dec, visible, closure_visible)
             tp_names = _type_param_names(node)
-            base_visible = visible | tp_names
+            base_visible = (visible | tp_names) if tp_names else visible
             for base in node.bases:
                 _visit(base, base_visible, closure_visible)
             for kw in node.keywords:
@@ -883,11 +890,11 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             class_bindings, class_star = _collect_scope_bindings(node.body, module_bindings, is_module=False)
             if class_star:
                 has_star_import = True
-            local_bindings = class_bindings | tp_names
+            local_bindings = (class_bindings | tp_names) if tp_names else class_bindings
             all_bound.update(local_bindings)
             # Class body sees class bindings, but methods inside do NOT inherit class scope in LEGB
-            class_visible = closure_visible | local_bindings
-            nested_closure = closure_visible | tp_names
+            class_visible = (closure_visible | local_bindings) if closure_visible else local_bindings
+            nested_closure = (closure_visible | tp_names) if tp_names else closure_visible
             for stmt in node.body:
                 _visit(stmt, class_visible, nested_closure)
             return
@@ -900,7 +907,7 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                     _visit(default, visible, closure_visible)
             params = _arg_names(node.args)
             all_bound.update(params)
-            lam_visible = closure_visible | params
+            lam_visible = (closure_visible | params) if closure_visible else params
             _visit(node.body, lam_visible, lam_visible)
             return
 
@@ -912,14 +919,15 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                 for target_node in ast.walk(gen.target):
                     if isinstance(target_node, ast.Name) and isinstance(target_node.ctx, ast.Store):
                         comp_bindings.add(target_node.id)
-                comp_visible = visible | comp_bindings
+                comp_visible = (visible | comp_bindings) if visible else comp_bindings
+                comp_closure = (closure_visible | comp_bindings) if closure_visible else comp_bindings
                 if idx > 0:
-                    _visit(gen.iter, comp_visible, closure_visible | comp_bindings)
+                    _visit(gen.iter, comp_visible, comp_closure)
                 for if_clause in gen.ifs:
-                    _visit(if_clause, comp_visible, closure_visible | comp_bindings)
+                    _visit(if_clause, comp_visible, comp_closure)
             all_bound.update(comp_bindings)
-            comp_visible = visible | comp_bindings
-            comp_closure = closure_visible | comp_bindings
+            comp_visible = (visible | comp_bindings) if visible else comp_bindings
+            comp_closure = (closure_visible | comp_bindings) if closure_visible else comp_bindings
             if isinstance(node, ast.DictComp):
                 _visit(node.key, comp_visible, comp_closure)
                 _visit(node.value, comp_visible, comp_closure)
@@ -927,18 +935,24 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                 _visit(node.elt, comp_visible, comp_closure)
             return
 
-        if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+        if _AST_TYPE_ALIAS is not None and isinstance(node, _AST_TYPE_ALIAS):
             tp_names = _type_param_names(node)
-            all_bound.update(tp_names)
-            _visit(node.value, visible | tp_names, closure_visible | tp_names)
+            if tp_names:
+                all_bound.update(tp_names)
+            _visit(
+                node.value,
+                (visible | tp_names) if tp_names else visible,
+                (closure_visible | tp_names) if tp_names else closure_visible,
+            )
             return
 
         for child in ast.iter_child_nodes(node):
             _visit(child, visible, closure_visible)
 
     for stmt in tree.body:
-        _visit(stmt, module_bindings, module_bindings)
+        _visit(stmt, _EMPTY_FROZENSET, _EMPTY_FROZENSET)
 
+    all_bound.update(module_bindings)
     return unbound_refs, all_bound, has_star_import
 
 
