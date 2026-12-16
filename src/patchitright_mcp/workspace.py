@@ -1,7 +1,7 @@
 import functools
 import os
-from pathlib import Path
-from typing import Any, Optional
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Optional, Union
 
 _PATH_FIELD_NAMES: tuple[str, ...] = ("target_file", "path", "file_path", "source_file")
 
@@ -16,9 +16,23 @@ def is_absolute_path(path_str: str) -> bool:
     return Path(stripped).is_absolute()
 
 
-def _has_traversal_segment(path_str: str) -> bool:
-    """Return True when path_str contains parent-directory traversal markers."""
-    return ".." in path_str or "/../" in path_str or "\\..\\" in path_str
+def has_traversal_segment(path: Union[str, os.PathLike[str]]) -> bool:
+    """Return True when path contains a '..' parent-directory traversal segment."""
+    if isinstance(path, os.PathLike):
+        raw = os.fspath(path)
+    elif isinstance(path, str):
+        raw = path
+    else:
+        return False
+    if not isinstance(raw, str):
+        return False
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    return (
+        ".." in PurePosixPath(stripped.replace("\\", "/")).parts
+        or ".." in PureWindowsPath(stripped).parts
+    )
 
 
 def format_relative_path_error(offenders: list[tuple[str, str]]) -> str:
@@ -41,7 +55,7 @@ def find_relative_path_arguments(
     offenders: list[tuple[str, str]] = []
 
     def _check(label: str, val: Any) -> None:
-        if isinstance(val, str) and val.strip() and not _has_traversal_segment(val) and not is_absolute_path(val):
+        if isinstance(val, str) and val.strip() and not has_traversal_segment(val) and not is_absolute_path(val):
             offenders.append((label, val))
 
     for key in (*_PATH_FIELD_NAMES, "target_glob"):
@@ -120,7 +134,7 @@ class Workspace:
     def resolve_safe_path(self, target_file: str) -> Path:
         """Resolve an absolute target path and reject relative paths or traversal sequences."""
         # Validate input to prevent path traversal vulnerability (pythonsecurity:S2083)
-        if _has_traversal_segment(target_file):
+        if has_traversal_segment(target_file):
             raise ValueError("fatal_context_mismatch")
 
         if not is_absolute_path(target_file):

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Mapping, Optional, Union
 
 from .fs_atomic import atomic_write_bytes, atomic_write_text
+from .workspace import has_traversal_segment
 
 _UNSET = object()
 _UNWRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
@@ -323,15 +324,24 @@ class FileTransaction:
     def _restore_from_backup_file(self, backup_path: Path, target_path: Path) -> bool:
         """Helper to restore a backup file under safety check."""
         try:
+            if (
+                has_traversal_segment(backup_path)
+                or has_traversal_segment(target_path)
+                or backup_path.is_symlink()
+                or target_path.is_symlink()
+            ):
+                return False
             # Security guard: prevent path traversal outside backup_root
             backup_root_norm = self.backup_root.resolve()
             backup_path_norm = backup_path.resolve()
             target_path_norm = target_path.resolve()
-            if backup_path_norm.exists() and backup_root_norm in backup_path_norm.parents:
-                # Double check to prevent traversal
-                if ".." not in str(target_path_norm) and target_path_norm.is_absolute():
-                    atomic_write_bytes(target_path_norm, backup_path_norm.read_bytes())  # NOSONAR
-                    return True
+            if (
+                backup_path_norm.exists()
+                and backup_root_norm in backup_path_norm.parents
+                and target_path_norm.is_absolute()
+            ):
+                atomic_write_bytes(target_path_norm, backup_path_norm.read_bytes())  # NOSONAR
+                return True
             return False
         except Exception as e:
             print(
@@ -488,7 +498,7 @@ class FileTransaction:
     ) -> None:
         """Unlink a target created during a crashed commit only if safe and not recreated after the backup."""
         try:
-            if ".." in bak_path.parts or ".." in target_path.parts:
+            if has_traversal_segment(bak_path) or has_traversal_segment(target_path):
                 return
             if bak_path.is_symlink() or target_path.is_symlink():
                 return
@@ -535,7 +545,12 @@ class FileTransaction:
     ) -> None:
         """Restore target file from .bak with timestamps and security path check."""
         try:
-            if bak_path.is_symlink() or ".." in target_path.parts or target_path.is_symlink():
+            if (
+                has_traversal_segment(bak_path)
+                or has_traversal_segment(target_path)
+                or bak_path.is_symlink()
+                or target_path.is_symlink()
+            ):
                 return
             # Security check: ensure bak_path is inside allowed_root
             allowed_root_norm = allowed_root.resolve()

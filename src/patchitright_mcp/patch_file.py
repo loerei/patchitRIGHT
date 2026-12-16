@@ -33,7 +33,7 @@ from .tx_executor import (
     generate_diff,
 )
 from .validators import SyntaxValidationError, ValidationService
-from .workspace import Workspace, is_absolute_path, resolve_transaction_root
+from .workspace import Workspace, has_traversal_segment, is_absolute_path, resolve_transaction_root
 
 __all__ = [
     "apply_last_dry_run",
@@ -158,7 +158,7 @@ def _resolve_target_glob(pattern: str, workspace: Workspace, cwd: Path) -> tuple
         return [], _create_error_response("Error: 'target_glob' must be a non-empty absolute glob pattern.")
 
     norm_pattern = pattern.replace("\\", "/").strip()
-    if ".." in Path(norm_pattern).parts:
+    if has_traversal_segment(pattern):
         return [], _handle_patch_file_value_error(ValueError("fatal_context_mismatch"), pattern)
     if not is_absolute_path(norm_pattern):
         return [], _create_error_response(
@@ -756,14 +756,14 @@ def patch_file(  # noqa: C901 # NOSONAR
             if multi_file_mode:
                 err_resp["file_index"] = file_idx
             return err_resp
-        item["target_file"] = os.path.normpath(tf)
         try:
-            resolved_paths.append(workspace.resolve_safe_path(item["target_file"]))
+            resolved_paths.append(workspace.resolve_safe_path(tf))
         except Exception as e:
-            err_resp = _handle_patch_file_value_error(e, item["target_file"])
+            err_resp = _handle_patch_file_value_error(e, tf)
             if multi_file_mode:
                 err_resp["file_index"] = file_idx
             return err_resp
+        item["target_file"] = os.path.normpath(tf)
 
     seen_resolved: dict[str, int] = {}
     for file_idx, rp in enumerate(resolved_paths):
@@ -1067,10 +1067,10 @@ def write_file(
     storage_path = kwargs.get("storage_path")
     bypass_validation = bool(kwargs.get("bypass_validation", False))
     try:
-        norm_tf = os.path.normpath(target_file)
         cwd = Path.cwd().resolve()
         workspace = Workspace(cwd, storage_path)
-        target_path = workspace.resolve_safe_path(norm_tf)
+        target_path = workspace.resolve_safe_path(target_file)
+        norm_tf = os.path.normpath(target_file)
     except ValueError as e:
         return _handle_patch_file_value_error(e, target_file)
 

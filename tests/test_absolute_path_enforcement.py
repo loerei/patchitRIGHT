@@ -274,3 +274,85 @@ async def test_retry_hint_attached_on_errors_and_conditional_on_arrays(tmp_path:
     dry_data = json.loads(dry_ok.content[0].text)
     assert isinstance(dry_data.get("run_id"), str)
     assert "retry_hint" not in dry_data
+
+
+@pytest.mark.asyncio
+async def test_consecutive_dot_filenames_work_end_to_end_and_relative_reports_absolute_required(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Relative foo..bar.ts triggers Absolute path required (not fatal_context_mismatch)
+    rel_res = await call_tool(
+        "write_file",
+        {"target_file": "foo..bar.ts", "code_content": "const x = 1;\n"},
+    )
+    assert rel_res.isError is True
+    rel_data = json.loads(rel_res.content[0].text)
+    assert "Absolute path required" in rel_data["error"]
+    assert rel_data["error"] != "fatal_context_mismatch"
+
+    # 2. Absolute write_file, patch_file, target_glob, and source_file succeed on '..' names
+    dot_file = tmp_path / "dir..v2" / "foo..bar.py"
+    w_res = write_file(target_file=str(dot_file), code_content="VAL = 1\n")
+    assert w_res.get("success") is True, w_res
+    assert dot_file.read_text(encoding="utf-8") == "VAL = 1\n"
+
+    p_res = patch_file(
+        target_file=str(dot_file),
+        search_content="VAL = 1",
+        replace_content="VAL = 2",
+    )
+    assert p_res.get("success") is True, p_res
+    assert dot_file.read_text(encoding="utf-8") == "VAL = 2\n"
+
+    glob_res = patch_file(
+        target_glob=str(tmp_path / "dir..v2" / "*.py"),
+        search_content="VAL = 2",
+        replace_content="VAL = 3",
+    )
+    assert glob_res.get("success") is True, glob_res
+    assert dot_file.read_text(encoding="utf-8") == "VAL = 3\n"
+
+    copied = tmp_path / "copied..out.py"
+    src_res = write_file(target_file=str(copied), source_file=str(dot_file))
+    assert src_res.get("success") is True, src_res
+    assert copied.read_text(encoding="utf-8") == "VAL = 3\n"
+
+
+def test_mid_path_absolute_traversal_rejected_before_normpath(tmp_path: Path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    victim = tmp_path / "victim.py"
+    victim.write_text("KEEP = 1\n", encoding="utf-8")
+
+    # 1. write_file rejects <tmp>/sub/../escaped.py without writing to disk
+    escaped_new = f"{tmp_path}/sub/../escaped.py"
+    res_write = write_file(target_file=escaped_new, code_content="BAD = True\n")
+    assert res_write.get("error") == "fatal_context_mismatch"
+    assert not (tmp_path / "escaped.py").exists()
+
+    # 2. patch_file rejects <tmp>/sub/../victim.py without modifying victim.py
+    escaped_victim = f"{tmp_path}/sub/../victim.py"
+    res_patch = patch_file(
+        target_file=escaped_victim,
+        search_content="KEEP = 1",
+        replace_content="KEEP = 999",
+    )
+    assert res_patch.get("error") == "fatal_context_mismatch"
+    assert victim.read_text(encoding="utf-8") == "KEEP = 1\n"
+
+    # 3. write_file(source_file=...) rejects <tmp>/sub/../victim.py
+    out_file = tmp_path / "out.py"
+    res_src = write_file(target_file=str(out_file), source_file=escaped_victim)
+    assert res_src.get("error") == "fatal_context_mismatch"
+    assert not out_file.exists()
+
+    # 4. patch_file(target_glob=...) rejects <tmp>/sub/../*.py
+    res_glob = patch_file(
+        target_glob=f"{tmp_path}/sub/../*.py",
+        search_content="KEEP = 1",
+        replace_content="KEEP = 999",
+    )
+    assert res_glob.get("error") == "fatal_context_mismatch"
+    assert victim.read_text(encoding="utf-8") == "KEEP = 1\n"
