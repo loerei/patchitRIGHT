@@ -28,6 +28,41 @@ _PYTHON_NON_DECLS = _PYTHON_BUILTINS | _PYTHON_KEYWORDS | frozenset({"self", "cl
 _AST_TYPE_ALIAS = getattr(ast, "TypeAlias", None)
 _AST_MATCH_CASE = getattr(ast, "match_case", None)
 _EMPTY_FROZENSET: frozenset[str] = frozenset()
+_PY_COMPOUND_HEADER_RE = re.compile(
+    r"^\s*(?:if|elif|else|for|async|while|with|try|except|finally|def|class|match|case)(?=[\s:*(])(?!\s*\.(?!\d))"
+)
+_PY_MULTILINE_HEADER_CLOSE_RE = re.compile(r"^\s*\)(?:\s*->[^:]+)?:$")
+_ORIG_SCOPE_BAILOUT_NODES: tuple[type[ast.AST], ...] = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+    ast.Global,
+    ast.Nonlocal,
+    *((ast.Match,) if hasattr(ast, "Match") else ()),
+    *((_AST_TYPE_ALIAS,) if _AST_TYPE_ALIAS is not None else ()),
+)
+_REPL_SCOPE_BAILOUT_NODES: tuple[type[ast.AST], ...] = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Global,
+    ast.Nonlocal,
+)
+_ORIG_COMPOUND_BAILOUT_NODES: tuple[type[ast.AST], ...] = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    *((ast.TryStar,) if hasattr(ast, "TryStar") else ()),
+)
 
 DEFAULT_TRANSIENT_SYMBOLS = {
     "err", "val", "key", "id", "req", "res", "data", "item", "config", "buf", "str", "self", "cls"
@@ -989,6 +1024,149 @@ def _detect_python_omitted_symbols(norm_file: str, patched_content: str) -> list
     return warnings
 
 
+def _min_leading_ws(text: str) -> str | None:
+    min_ws: str | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        ws = line[: len(line) - len(line.lstrip())]
+        if min_ws is None or len(ws) < len(min_ws):
+            min_ws = ws
+    return min_ws
+
+
+def _line_ends_in_unclosed_py_string(line: str) -> bool:
+    return _scan_comments_and_strings(normalize_lf(line), is_python=True)[1]
+
+
+def _has_unbalanced_brackets(line: str) -> bool:
+    stack: list[str] = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for ch in line:
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack[-1] != pairs[ch]:
+                return True
+            stack.pop()
+    return bool(stack)
+
+
+def _has_preceding_continuation(norm_file: str, orig_lines_start: int, filename: str) -> bool:
+    pos = orig_lines_start
+    while pos > 0:
+        line_end = pos - 1  # index of '\n' immediately preceding pos
+        prev_nl = norm_file.rfind("\n", 0, line_end)
+        line_start = prev_nl + 1
+        line = norm_file[line_start:line_end]
+        if line_start >= 2 and norm_file[line_start - 2] == "\\":
+            return True
+        stripped = line.strip()
+        if not stripped:
+            pos = line_start
+            continue
+        if '"""' in line or "'''" in line:
+            if (
+                line.count('"""') % 2 != 0
+                or line.count("'''") % 2 != 0
+                or "\\" in line
+                or "#" in line
+                or '""""' in line
+                or "''''" in line
+            ):
+                return True
+        if stripped.startswith("#"):
+            pos = line_start
+            continue
+        masked_line = mask_comments_and_strings(line, filename).rstrip()
+        if _line_ends_in_unclosed_py_string(line):
+            return True
+        if not masked_line:
+            pos = line_start
+            continue
+        if masked_line.endswith(("(", "[", "{", ",", "\\", "|", "=")):
+            return True
+        if masked_line.endswith("as") and (
+            len(masked_line) == 2 or not f"_{masked_line[-3]}".isidentifier()
+        ):
+            return True
+        if masked_line.endswith(":"):
+            if _PY_COMPOUND_HEADER_RE.match(masked_line) is not None:
+                return _has_unbalanced_brackets(masked_line)
+            if _PY_MULTILINE_HEADER_CLOSE_RE.match(masked_line) is not None:
+                return _has_unbalanced_brackets(masked_line.lstrip()[1:])
+            return True
+        return False
+    return False
+
+
+def _can_short_circuit_python_single_hunk(
+    norm_file: str,
+    match_start: int,
+    match_end: int,
+    norm_replace: str,
+    filename: str,
+) -> bool:
+    """
+    Conservative single-hunk Python fast-path check.
+    Returns True ONLY when skipping full-file LEGB analysis is provably sound.
+    """
+    orig_lines_start = norm_file.rfind("\n", 0, match_start) + 1
+    if match_end > match_start and norm_file[match_end - 1] == "\n":
+        orig_lines_end = match_end
+    else:
+        nl = norm_file.find("\n", match_end)
+        orig_lines_end = len(norm_file) if nl == -1 else nl + 1
+
+    orig_lines = norm_file[orig_lines_start:orig_lines_end]
+    repl_lines = (
+        norm_file[orig_lines_start:match_start]
+        + norm_replace
+        + norm_file[match_end:orig_lines_end]
+    )
+
+    if orig_lines_end < len(norm_file) and repl_lines and not repl_lines.endswith("\n"):
+        return False
+
+    if '"""' in orig_lines or "'''" in orig_lines or '"""' in repl_lines or "'''" in repl_lines:
+        return False
+
+    orig_ws = _min_leading_ws(orig_lines)
+    repl_ws = _min_leading_ws(repl_lines)
+    if orig_ws is not None and repl_ws is not None and orig_ws != repl_ws:
+        return False
+
+    if _has_preceding_continuation(norm_file, orig_lines_start, filename):
+        return False
+
+    try:
+        orig_tree = ast.parse(textwrap.dedent(orig_lines))
+        repl_tree = ast.parse(textwrap.dedent(repl_lines))
+    except (SyntaxError, ValueError):
+        return False
+
+    for stmt in orig_tree.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, (ast.Name, ast.Tuple, ast.List)):
+            return False
+
+    if any(isinstance(node, _ORIG_SCOPE_BAILOUT_NODES) for node in ast.walk(orig_tree)):
+        return False
+
+    if any(isinstance(node, _REPL_SCOPE_BAILOUT_NODES) for node in ast.walk(repl_tree)) or (
+        not repl_tree.body
+        and any(isinstance(node, _ORIG_COMPOUND_BAILOUT_NODES) for node in ast.walk(orig_tree))
+    ):
+        return False
+
+    orig_bindings, orig_star = _collect_scope_bindings(orig_tree.body, set(), is_module=False)
+    if orig_star:
+        return False
+
+    repl_bindings, _ = _collect_scope_bindings(repl_tree.body, set(), is_module=False)
+    non_transient_orig = {s for s in orig_bindings if not is_transient_symbol(s)}
+    return non_transient_orig <= repl_bindings
+
+
 def detect_omitted_symbols(
     file_content: str,
     match_start: int,
@@ -1005,14 +1183,20 @@ def detect_omitted_symbols(
         return []
 
     norm_file = normalize_lf(file_content)
-    lines = norm_file.splitlines()
-    if len(lines) > MAX_FILE_LINES or len(norm_file.encode('utf-8')) > MAX_FILE_BYTES:
+    if _exceeds_symbol_check_limits(norm_file):
         return []
 
-    patched_content = norm_file[:match_start] + replace_content + norm_file[match_end:]
+    norm_replace = normalize_lf(replace_content)
+    patched_content = norm_file[:match_start] + norm_replace + norm_file[match_end:]
+    if _exceeds_symbol_check_limits(patched_content):
+        return []
 
     ext = Path(filename).suffix.lower() if filename else ""
     if ext == ".py":
+        if _can_short_circuit_python_single_hunk(
+            norm_file, match_start, match_end, norm_replace, filename
+        ):
+            return []
         py_warnings = _detect_python_omitted_symbols(norm_file, patched_content)
         if py_warnings is not None:
             return py_warnings

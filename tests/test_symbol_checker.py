@@ -1311,3 +1311,662 @@ def test_analyze_python_scopes_pep695_type_params():
     assert "T" not in unbound_refs
     assert {"Alias", "Box", "generic_fn"} <= all_bound
     assert has_star_import is False
+
+
+def _detect_with_slice(file_content: str, original_slice: str, replace_content: str, filename: str = "mod.py") -> list[str]:
+    start = file_content.find(original_slice)
+    assert start != -1, f"Slice not found: {original_slice!r}"
+    return detect_omitted_symbols(
+        file_content=file_content,
+        match_start=start,
+        match_end=start + len(original_slice),
+        original_slice=original_slice,
+        replace_content=replace_content,
+        filename=filename,
+    )
+
+
+def test_detect_omitted_symbols_oversized_replace_zero_ast_parse(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    real_parse = symbol_checker.ast.parse
+    parse_calls = 0
+
+    def spy_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker.ast, "parse", spy_parse)
+
+    base = "def run():\n    helper_val = 1\n    return helper_val\n"
+    orig = "    helper_val = 1\n"
+    oversized_lines = "    x = 1\n" * (symbol_checker.MAX_FILE_LINES + 1)
+    oversized_bytes = "    # " + ("a" * symbol_checker.MAX_FILE_BYTES) + "\n"
+    oversized_utf8 = "    # " + ("中" * ((symbol_checker.MAX_FILE_BYTES // 3) + 10)) + "\n"
+
+    for repl in (oversized_lines, oversized_bytes, oversized_utf8):
+        assert _detect_with_slice(base, orig, repl, "big.py") == []
+
+    assert parse_calls == 0
+
+
+def test_detect_omitted_symbols_null_byte_value_error_symmetry(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    def _run_cases():
+        # Null byte in original_slice / file_content
+        src1 = "helper_val = 1\x00\nresult = helper_val\n"
+        w1 = _detect_with_slice(src1, "helper_val = 1\x00\n", "# removed\n", "mod.py")
+        assert any("Symbol Omission Alert: 'helper_val'" in w for w in w1)
+
+        # Null byte introduced in replace_content
+        src2 = "helper_val = 1\nresult = helper_val\n"
+        w2 = _detect_with_slice(src2, "helper_val = 1\n", "# removed\x00\n", "mod.py")
+        assert any("Symbol Omission Alert: 'helper_val'" in w for w in w2)
+
+    _run_cases()
+
+    real_parse = symbol_checker.ast.parse
+
+    def py310_null_parse(source, *args, **kwargs):
+        if isinstance(source, str) and "\x00" in source:
+            raise ValueError("source code string cannot contain null bytes")
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker.ast, "parse", py310_null_parse)
+    _run_cases()
+
+
+def test_python_single_hunk_fast_path_skips_full_scope_walk(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    real_analyze = symbol_checker._analyze_python_scopes
+    analyze_calls = 0
+
+    def spy_analyze(*args, **kwargs):
+        nonlocal analyze_calls
+        analyze_calls += 1
+        return real_analyze(*args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker, "_analyze_python_scopes", spy_analyze)
+
+    # 1. Identifier-preserving literal/additive edit
+    src1 = "def calc(x, y):\n    offset = x + y + 10\n    return offset\n"
+    assert _detect_with_slice(src1, "    offset = x + y + 10\n", "    offset = x + y + 100\n") == []
+
+    # 2. Trailing-newline comment replacement right before def inner(): pass
+    src2 = "def outer():\n    # old comment\n    def inner(): pass\n    return inner\n"
+    assert _detect_with_slice(src2, "    # old comment\n", "    # updated comment\n") == []
+
+    # 3. Clean full-line empty deletion before multi-line def inner(): header
+    src3 = "def outer():\n    # old comment\n    def inner():\n        pass\n    return inner\n"
+    assert _detect_with_slice(src3, "    # old comment\n", "") == []
+
+    # 4. Preceding line with apostrophe inside # comment
+    src4 = "def outer():\n    x = 1  # don't touch\n    offset = x + 10\n    return offset\n"
+    assert _detect_with_slice(src4, "    offset = x + 10\n", "    offset = x + 20\n") == []
+
+    # 5. Complete compound headers, Black/Ruff multi-line closers, and identifiers ending in 'as'
+    positive_cases = [
+        ("def f(x, y):\n    offset = x + y + 1\n    return offset\n", "    offset = x + y + 1\n", "    offset = x + y + 2\n"),
+        ("def f(cond):\n    if cond:\n        offset = 1\n        return offset\n", "        offset = 1\n", "        offset = 2\n"),
+        ("def f(pt):\n    match pt:\n        case Point(x):\n            offset = x + 1\n            return offset\n", "            offset = x + 1\n", "            offset = x + 2\n"),
+        ('def f(pt):\n    match pt:\n        case {"k": x}:\n            offset = x + 1\n            return offset\n', "            offset = x + 1\n", "            offset = x + 2\n"),
+        ("def f(pt):\n    match pt:\n        case .5:\n            offset = 1\n            return offset\n", "            offset = 1\n", "            offset = 2\n"),
+        ("def f(\n    x: int,\n) -> int:\n    offset = x + 10\n    return offset\n", "    offset = x + 10\n", "    offset = x + 20\n"),
+        ("def f(\n    x,\n):\n    offset = x + 10\n    return offset\n", "    offset = x + 10\n", "    offset = x + 20\n"),
+        ("def f(alias):\n    alias\n    offset = 1\n    return offset\n", "    offset = 1\n", "    offset = 2\n"),
+        ("def f(foo_as):\n    foo_as\n    offset = 1\n    return offset\n", "    offset = 1\n", "    offset = 2\n"),
+        ("def f(αas):\n    αas\n    offset = 1\n    return offset\n", "    offset = 1\n", "    offset = 2\n"),
+    ]
+    for src, orig, repl in positive_cases:
+        assert _detect_with_slice(src, orig, repl) == []
+
+    assert analyze_calls == 0
+
+    # 6. >= 1,000-line file near EOF with single-line docstring: O(line length) masking only
+    real_mask = symbol_checker.mask_comments_and_strings
+    mask_calls: list[str] = []
+
+    def spy_mask(content: str, filename: str) -> str:
+        mask_calls.append(content)
+        return real_mask(content, filename)
+
+    monkeypatch.setattr(symbol_checker, "mask_comments_and_strings", spy_mask)
+
+    filler = "".join(f"filler_{i} = {i}\n" for i in range(1000))
+    large_src = (
+        filler
+        + "def compute_final(base_val):\n"
+        + '    """Compute value."""\n'
+        + "    offset = base_val + 10\n"
+        + "    return offset\n"
+    )
+    assert _detect_with_slice(large_src, "    offset = base_val + 10\n", "    offset = base_val + 20\n") == []
+    assert len(mask_calls) >= 2
+    assert all(len(c) <= 200 for c in mask_calls)
+    assert analyze_calls == 0
+
+
+def test_python_single_hunk_trailing_newline_drop_and_repl_scope_bailouts(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    # Trailing-newline-drop (a): comment swallow
+    src_a = (
+        "def run():\n"
+        "    # old comment\n"
+        "    helper_val = 1\n"
+        "    return helper_val\n"
+    )
+    w_a = _detect_with_slice(src_a, "    # old comment\n", "    # new comment")
+    assert any("Symbol Omission Alert: 'helper_val'" in w for w in w_a)
+
+    # Trailing-newline-drop (b): inline comment swallow
+    src_b = (
+        "def run():\n"
+        "    keep_val = 1\n"
+        "    helper_val = 2\n"
+        "    return keep_val + helper_val\n"
+    )
+    w_b = _detect_with_slice(src_b, "    keep_val = 1\n", "    keep_val = 1 # ")
+    assert any("Symbol Omission Alert: 'helper_val'" in w for w in w_b)
+
+    # _REPL_SCOPE_BAILOUT_NODES Case A: def / async def replacing if cond:
+    src_scope_a = (
+        "def outer():\n"
+        "    if cond:\n"
+        "        pass\n"
+        "        helper_val = 2\n"
+        "    return helper_val\n"
+    )
+    for repl in ("    def _inner():\n        pass\n", "    async def _inner():\n        pass\n"):
+        w = _detect_with_slice(src_scope_a, "    if cond:\n        pass\n", repl)
+        assert any("Symbol Omission Alert: 'helper_val'" in msg for msg in w)
+
+    # _REPL_SCOPE_BAILOUT_NODES Case B: class replacing comment inside indented block
+    src_scope_b = (
+        "def outer():\n"
+        "    if cond:\n"
+        "        x = 1\n"
+        "    # note\n"
+        "        helper_val = 2\n"
+        "    return helper_val\n"
+    )
+    w_cls = _detect_with_slice(src_scope_b, "    # note\n", "    class _Inner:\n        pass\n")
+    assert any("Symbol Omission Alert: 'helper_val'" in msg for msg in w_cls)
+
+    # _REPL_SCOPE_BAILOUT_NODES Case C: global and nonlocal spy isolation
+    real_detect = symbol_checker._detect_python_omitted_symbols
+    calls = 0
+
+    def spy_detect(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_detect(*args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker, "_detect_python_omitted_symbols", spy_detect)
+
+    src_glob = "helper_val = 1\ndef f():\n    # note\n    return helper_val\n"
+    _detect_with_slice(src_glob, "    # note\n", "    global helper_val\n")
+    assert calls == 1
+
+    calls = 0
+    src_nonloc = "def outer():\n    helper_val = 1\n    def inner():\n        # note\n        return helper_val\n    return inner\n"
+    _detect_with_slice(src_nonloc, "        # note\n", "        nonlocal helper_val\n")
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("fn_header", "compound_slice"),
+    [
+        ("def outer(cond, items, ctx):", "    if cond:\n        pass\n"),
+        ("def outer(cond, items, ctx):", "    for x in items:\n        pass\n"),
+        ("async def outer(cond, items, ctx):", "    async for x in items:\n        pass\n"),
+        ("def outer(cond, items, ctx):", "    while cond:\n        pass\n"),
+        ("def outer(cond, items, ctx):", "    with ctx():\n        pass\n"),
+        ("async def outer(cond, items, ctx):", "    async with ctx():\n        pass\n"),
+        ("def outer(cond, items, ctx):", "    try:\n        pass\n    except Exception:\n        pass\n"),
+    ],
+)
+def test_python_orig_compound_bailout_matrix(fn_header, compound_slice):
+    file_content = (
+        f"{fn_header}\n"
+        "    def inner():\n"
+        "        x = 1\n"
+        f"{compound_slice}"
+        "        helper_val = 2\n"
+        "    return helper_val\n"
+    )
+    for repl in ("", "    # removed\n"):
+        warnings = _detect_with_slice(file_content, compound_slice, repl)
+        assert any("Symbol Omission Alert: 'helper_val'" in w for w in warnings)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="except* requires Python 3.11+")
+def test_python_orig_compound_bailout_trystar():
+    compound_slice = "    try:\n        pass\n    except* Exception:\n        pass\n"
+    file_content = (
+        "def outer():\n"
+        "    def inner():\n"
+        "        x = 1\n"
+        f"{compound_slice}"
+        "        helper_val = 2\n"
+        "    return helper_val\n"
+    )
+    for repl in ("", "    # removed\n"):
+        warnings = _detect_with_slice(file_content, compound_slice, repl)
+        assert any("Symbol Omission Alert: 'helper_val'" in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    "closing_line",
+    [
+        '# line2"""],',
+        '# \\""" end"""],',
+        'end"""],  # note: """',
+        '"""],  # """',
+        'x = 1 # \\""" end"""],',
+    ],
+)
+def test_python_multiline_triple_quote_closing_line_bailout(closing_line):
+    file_content = (
+        "def f(d):\n"
+        "    [\n"
+        '        d["""line1\n'
+        "normal_code = 1\n"
+        f"{closing_line}\n"
+        "        [helper_val]\n"
+        "    ] = [1, [2]]\n"
+        "    return helper_val\n"
+    )
+    warnings = _detect_with_slice(file_content, "        [helper_val]\n", "        [other_val]\n")
+    assert any("Symbol Omission Alert: 'helper_val'" in w for w in warnings)
+
+
+def test_python_preceding_continuation_and_unclosed_string_guards(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    # 1. # comment inside multi-line import
+    imp_src = (
+        "from mod import (\n"
+        "    keep_fn,\n"
+        "    # comment between imports\n"
+        "    helper_fn,\n"
+        ")\n"
+        "result = helper_fn()\n"
+    )
+    w_imp = _detect_with_slice(imp_src, "    helper_fn,\n", "")
+    assert any("Symbol Omission Alert: 'helper_fn'" in w for w in w_imp)
+
+    # 2. Backslash-continued string continuation
+    bs_src = (
+        "def f(d):\n"
+        "    [\n"
+        '        d["line1 \\\n'
+        'line2"],\n'
+        "        [helper_val]\n"
+        "    ] = [1, [2]]\n"
+        "    return helper_val\n"
+    )
+    w_bs = _detect_with_slice(bs_src, "        [helper_val]\n", "        [other_val]\n")
+    assert any("Symbol Omission Alert: 'helper_val'" in w for w in w_bs)
+
+    # 3. Direct _line_ends_in_unclosed_py_string boundary checks
+    unclosed_checks = [
+        ("x = 1  # don't", False),
+        ('    """Don\'t compute."""', False),
+        (r'x = "a\\"', False),
+        (r'x = "a\"', True),
+        ('s = "hello \\', True),
+        ('x = "unclosed', True),
+        ('x = f"prefix {a +  # "', True),
+        ('hex_str = f"{val:#x}"', False),
+        ('s = f"prefix {d["#"] + foo', True),
+        ('s = f"prefix {d["}"] + foo', True),
+        ("s = f\"prefix {d['}\"'] + foo", True),
+        ('s = f"prefix {x # } "', True),
+        ('s = f"outer {f"inner {d["}"] + foo', True),
+    ]
+    for line, expected in unclosed_checks:
+        assert symbol_checker._line_ends_in_unclosed_py_string(line) is expected, f"Failed on {line!r}"
+
+    # 4. Unconditional Python 3.10+ bailout spy under PEP 701 / # comment f-string lines
+    real_detect = symbol_checker._detect_python_omitted_symbols
+    detect_calls = 0
+
+    def spy_detect(*args, **kwargs):
+        nonlocal detect_calls
+        detect_calls += 1
+        return real_detect(*args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker, "_detect_python_omitted_symbols", spy_detect)
+
+    for header in ('s = f"prefix {d["}"] +\n', 's = f"prefix {x # } "\n'):
+        detect_calls = 0
+        src = f'{header}    1\n    }}"\n'
+        w = _detect_with_slice(src, "    1\n", "    2\n")
+        assert w == []
+        assert detect_calls == 1
+
+    # 5. Non-omission bailout subcases: "foo"\n"bar" & odd triple-quote short-circuit
+    real_mask = symbol_checker.mask_comments_and_strings
+    mask_calls: list[str] = []
+
+    def spy_mask(content: str, filename: str) -> str:
+        mask_calls.append(content)
+        return real_mask(content, filename)
+
+    monkeypatch.setattr(symbol_checker, "mask_comments_and_strings", spy_mask)
+
+    detect_calls = 0
+    mask_calls.clear()
+    src_concat = 'x = (\n    "foo"\n    "bar"\n)\n'
+    assert _detect_with_slice(src_concat, '    "bar"\n', '    "baz"\n') == []
+    assert detect_calls == 1
+    assert len(mask_calls) >= 1
+    assert all(len(c) <= 200 for c in mask_calls)
+
+    detect_calls = 0
+    mask_calls.clear()
+    src_odd_tq = 's = """\nhello\n"""\n'
+    assert _detect_with_slice(src_odd_tq, "hello\n", "world\n") == []
+    assert detect_calls == 1
+    assert len(mask_calls) == 0
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 701 f-strings require Python 3.12+")
+def test_python_pep701_multiline_fstring_omission_bailout():
+    src = (
+        "def f(d):\n"
+        "    [\n"
+        '        d[f"prefix {d["#"] +\n'
+        '            "suffix"}"],\n'
+        "        [helper_val]\n"
+        "    ] = [1, [2]]\n"
+        "    return helper_val\n"
+    )
+    w = _detect_with_slice(src, "        [helper_val]\n", "        [other_val]\n")
+    assert any("Symbol Omission Alert: 'helper_val'" in msg for msg in w)
+
+
+def test_python_with_as_match_case_and_spy_isolations(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    # 1. Multi-line with (... as ...) & ...as omission fixtures
+    for as_line in ("        cm() as\n", "        ...as\n"):
+        if as_line.strip() == "...as":
+            src = (
+                "def f():\n"
+                "    with (\n"
+                "        ...as\n"
+                "        [helper_val]\n"
+                "    ):\n"
+                "        return helper_val\n"
+            )
+        else:
+            src = (
+                "def f(cm):\n"
+                "    with (\n"
+                "        cm() as\n"
+                "        [helper_val]\n"
+                "    ):\n"
+                "        return helper_val\n"
+            )
+        w = _detect_with_slice(src, "        [helper_val]\n", "        [other_val]\n")
+        assert any("Symbol Omission Alert: 'helper_val'" in msg for msg in w)
+
+    # 2. Multi-line match/case keyword = and mapping key omission fixtures
+    match_cases = [
+        (
+            "def f(pt, Point):\n"
+            "    match pt:\n"
+            "        case Point(\n"
+            "            x=\n"
+            "            Point(helper_val)\n"
+            "        ):\n"
+            "            return helper_val\n"
+        ),
+        (
+            "def f(pt, Point):\n"
+            "    match pt:\n"
+            "        case {\n"
+            '            "k":\n'
+            "                Point(helper_val)\n"
+            "        }:\n"
+            "            return helper_val\n"
+        ),
+        (
+            "def f(pt, Point, MOD):\n"
+            "    match pt:\n"
+            "        case {\n"
+            "            MOD.KEY:\n"
+            "                Point(helper_val)\n"
+            "        }:\n"
+            "            return helper_val\n"
+        ),
+        (
+            "def f(pt, Point, case):\n"
+            "    match pt:\n"
+            "        case {\n"
+            "            case.KEY:\n"
+            "                Point(helper_val)\n"
+            "        }:\n"
+            "            return helper_val\n"
+        ),
+        (
+            "def f(pt, Point, case):\n"
+            "    match pt:\n"
+            "        case {\n"
+            "            case . KEY:\n"
+            "                Point(helper_val)\n"
+            "        }:\n"
+            "            return helper_val\n"
+        ),
+        (
+            "def f(pt, Point, match):\n"
+            "    match pt:\n"
+            "        case {\n"
+            "            match . KEY:\n"
+            "                Point(helper_val)\n"
+            "        }:\n"
+            "            return helper_val\n"
+        ),
+        (
+            "def f(pt, Point):\n"
+            "    match pt:\n"
+            '        case {"k":\n'
+            "            Point(helper_val)\n"
+            "        }:\n"
+            "            return helper_val\n"
+        ),
+    ]
+    for src in match_cases:
+        w = _detect_with_slice(src, "Point(helper_val)", "Point(other_val)")
+        assert any("Symbol Omission Alert: 'helper_val'" in msg for msg in w), f"Failed on:\n{src}"
+
+    # 3. Non-masking pass-through spy isolation tests on _detect_python_omitted_symbols
+    real_detect = symbol_checker._detect_python_omitted_symbols
+    detect_calls = 0
+
+    def spy_detect(*args, **kwargs):
+        nonlocal detect_calls
+        detect_calls += 1
+        return real_detect(*args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker, "_detect_python_omitted_symbols", spy_detect)
+
+    iso_cases = [
+        (
+            "def f(cm, obj):\n    with (\n        cm() as\n        obj.attr\n    ):\n        return obj\n",
+            "        obj.attr\n",
+            "        obj.other\n",
+        ),
+        (
+            "def f(obj):\n    with (\n        ...as\n        obj.attr\n    ):\n        return obj\n",
+            "        obj.attr\n",
+            "        obj.other\n",
+        ),
+        (
+            "def f(helper_val, other_val):\n    x = 1\n    [helper_val]\n    return x\n",
+            "    [helper_val]\n",
+            "    [other_val]\n",
+        ),
+        (
+            "def f(val, Point):\n    match val:\n        case (\n            Point(1) |\n            Point(2)\n        ):\n            return 1\n",
+            "            Point(2)\n",
+            "            Point(3)\n",
+        ),
+        (
+            'def f(pt, case, Point):\n    match pt:\n        case {\n            "a":\n                case(1)} | {"k":\n                    Point(2)\n                }:\n            return 1\n',
+            "                    Point(2)\n",
+            "                    Point(3)\n",
+        ),
+    ]
+    for src, orig, repl in iso_cases:
+        detect_calls = 0
+        assert _detect_with_slice(src, orig, repl) == []
+        assert detect_calls == 1, f"Expected bailout for:\n{src}"
+
+
+def test_python_single_hunk_comprehensive_omission_bailouts(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    # 1. Multi-line import removal & alias rename
+    imp2 = "from mod import (\n    keep_fn,\n    helper_fn,\n)\nres = helper_fn()\n"
+    assert any("Symbol Omission Alert: 'helper_fn'" in w for w in _detect_with_slice(imp2, "    helper_fn,\n", ""))
+    assert any(
+        "Symbol Omission Alert: 'helper_fn'" in w
+        for w in _detect_with_slice(imp2, "    helper_fn,\n", "    helper_fn as new_alias,\n")
+    )
+
+    # 2. Multi-line signature parameter removal & param-to-load edit
+    sig_src = (
+        "def calc(\n"
+        "    scale_factor,\n"
+        "    offset,\n"
+        "):\n"
+        "    return scale_factor + offset\n"
+    )
+    assert any("Symbol Omission Alert: 'scale_factor'" in w for w in _detect_with_slice(sig_src, "    scale_factor,\n", ""))
+    assert any(
+        "Symbol Omission Alert: 'scale_factor'" in w
+        for w in _detect_with_slice(sig_src, "    scale_factor,\n    offset,\n", "    offset=scale_factor,\n")
+    )
+
+    # 3. Comprehension loop target rename
+    comp_src = "def f(items):\n    out = [my_elem * 2 for my_elem in items]\n    return out\n"
+    assert any(
+        "Symbol Omission Alert: 'my_elem'" in w
+        for w in _detect_with_slice(
+            comp_src,
+            "    out = [my_elem * 2 for my_elem in items]\n",
+            "    out = [my_elem * 2 for other_elem in items]\n",
+        )
+    )
+
+    # 4. Same-indent nested scope downgrades
+    base_scope = "def f():\n    helper_val = 10\n    return helper_val\n"
+    for repl in (
+        "    [helper_val for helper_val in [10]]\n",
+        "    fn = lambda: (helper_val := 1)\n",
+        "    def _init(): helper_val = 1\n",
+        "    class _C: helper_val = 1\n",
+    ):
+        assert any(
+            "Symbol Omission Alert: 'helper_val'" in w
+            for w in _detect_with_slice(base_scope, "    helper_val = 10\n", repl)
+        )
+
+    # 5. Triple-quote boundary deletion (including polarity inversion swallowing helper_val)
+    tq_src = 'def f():\n    """start"""\n    helper_val = 1\n    # """\n    return helper_val\n'
+    w_tq = _detect_with_slice(tq_src, '    """start"""\n', '    """start\n')
+    assert any("Symbol Omission Alert: 'helper_val'" in w for w in w_tq)
+
+    # 6. match/case binding removal
+    mc_src = (
+        "def f(subject):\n"
+        "    match subject:\n"
+        "        case [bound_val]:\n"
+        "            return bound_val\n"
+    )
+    assert any(
+        "Symbol Omission Alert: 'bound_val'" in w
+        for w in _detect_with_slice(mc_src, "        case [bound_val]:\n", "        case [_]:\n")
+    )
+
+    # 7. Declaration-to-load conversion (foo = 1 -> bar = foo)
+    d2l = "def f():\n    foo = 1\n    return foo\n"
+    assert any(
+        "Symbol Omission Alert: 'foo'" in w
+        for w in _detect_with_slice(d2l, "    foo = 1\n", "    bar = foo\n")
+    )
+
+    # 8. for-target & non-transient except ... as caught_exc removal
+    for_src = "def f(items):\n    for loop_elem in items:\n        use_elem = loop_elem\n    return loop_elem\n"
+    assert any(
+        "Symbol Omission Alert: 'loop_elem'" in w
+        for w in _detect_with_slice(for_src, "    for loop_elem in items:\n", "    if items:\n")
+    )
+
+    exc_src = (
+        "def f():\n"
+        "    try:\n"
+        "        risky()\n"
+        "    except ValueError as caught_exc:\n"
+        "        return caught_exc\n"
+    )
+    assert any(
+        "Symbol Omission Alert: 'caught_exc'" in w
+        for w in _detect_with_slice(exc_src, "    except ValueError as caught_exc:\n", "    except ValueError:\n")
+    )
+
+    # 9. PEP 3131 Unicode identifier removal from 2-item import
+    uni_src = "from mod import (\n    keep_fn,\n    αβ,\n)\nres = αβ()\n"
+    assert any("Symbol Omission Alert: 'αβ'" in w for w in _detect_with_slice(uni_src, "    αβ,\n", ""))
+
+    # 10. global binding removal (full removal + local-only retention)
+    glob_src = (
+        "def init_state():\n"
+        "    global helper_val\n"
+        "    helper_val = 1\n"
+        "\n"
+        "result = helper_val\n"
+    )
+    glob_orig = "    global helper_val\n    helper_val = 1\n"
+    for repl in ("    pass\n", "    helper_val = 1\n"):
+        assert any("Symbol Omission Alert: 'helper_val'" in w for w in _detect_with_slice(glob_src, glob_orig, repl))
+
+    # 11. Verbatim leading-whitespace mismatch: (a) scope-indent shift
+    shift_src = (
+        "def outer():\n"
+        "    def inner():\n"
+        "        pass\n"
+        "    helper_val = 1\n"
+        "    return helper_val\n"
+    )
+    assert any(
+        "Symbol Omission Alert: 'helper_val'" in w
+        for w in _detect_with_slice(shift_src, "    helper_val = 1\n", "        helper_val = 1\n")
+    )
+
+    # 11. Verbatim leading-whitespace mismatch: (b) equal-length tab vs space spy
+    real_detect = symbol_checker._detect_python_omitted_symbols
+    detect_calls = 0
+
+    def spy_detect(*args, **kwargs):
+        nonlocal detect_calls
+        detect_calls += 1
+        return real_detect(*args, **kwargs)
+
+    monkeypatch.setattr(symbol_checker, "_detect_python_omitted_symbols", spy_detect)
+    tab_src = "def f():\n\thelper_val = 1\n\treturn helper_val\n"
+    _detect_with_slice(tab_src, "\thelper_val = 1\n", " helper_val = 1\n")
+    assert detect_calls == 1
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type statement requires Python 3.12+")
+def test_python_single_hunk_pep695_type_alias_omission_bailout():
+    src = "type MyAlias = list[int]\ndef f(x: MyAlias) -> MyAlias:\n    return x\n"
+    w = _detect_with_slice(src, "type MyAlias = list[int]\n", "# removed\n")
+    assert any("Symbol Omission Alert: 'MyAlias'" in msg for msg in w)
