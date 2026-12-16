@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+import threading
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -23,6 +24,7 @@ from .dry_run import (
     batch_patch_files,
 )
 from .patch_applier import _process_single_file_in_memory
+from .retry_stash import get_current_cancel_event, is_current_op_cancelled
 from .self_mod_safety import (
     _get_linter_suggestion,
     run_startup_recovery,
@@ -564,7 +566,12 @@ def _append_source_mutations(
     bypass_validation: bool = False,
 ) -> Optional[dict]:
     """Attach standalone cut_source/delete_source mutations to transaction plan."""
+    if is_current_op_cancelled():
+        return _create_error_response("Operation cancelled after timeout.")
+
     for source_path, mutations in source_mutations.items():
+        if is_current_op_cancelled():
+            return _create_error_response("Operation cancelled after timeout.")
         if not mutations:
             continue
         norm_src = os.path.normcase(str(source_path))
@@ -1036,6 +1043,8 @@ def patch_file(  # noqa: C901 # NOSONAR
 
     # Phase 2: Execute each file item using pre-resolved handoff and coalesced cut_source slices
     batch_pairs = list(zip(file_items, resolved_paths))
+    cache_lock = threading.Lock() if len(file_items) > 1 else None
+    cancel_event = get_current_cancel_event()
     outcomes = run_batch_items(
         batch_pairs,
         lambda idx, pair: _process_batch_item(
@@ -1053,8 +1062,13 @@ def patch_file(  # noqa: C901 # NOSONAR
             pre_prepared_items=pre_prepared_items,
             mutating_consumer_indices=mutating_consumer_indices,
             cut_mutations_by_norm=cut_mutations_by_norm,
+            cache_lock=cache_lock,
         ),
+        cancel_event=cancel_event,
     )
+
+    if is_current_op_cancelled():
+        return _create_error_response("Operation cancelled after timeout.")
 
     errors = [outcome for outcome in outcomes if isinstance(outcome, BatchError)]
     if errors:

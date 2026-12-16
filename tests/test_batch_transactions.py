@@ -2,14 +2,10 @@
 
 from pathlib import Path
 import os
-import json
-import pytest
 from unittest.mock import patch
 
 from patchitright_mcp.patch_file import patch_file, batch_patch_files, run_startup_recovery
-from patchitright_mcp.engine import PatchEngine
 from patchitright_mcp.dry_run import apply_last_dry_run
-from patchitright_mcp.run_cache import get_cache
 
 
 class TestBatchTransactions:
@@ -175,10 +171,6 @@ class TestBatchTransactions:
 
         # Test apply_last_dry_run
         run_id = res_dry["run_id"]
-        res_apply = patch_file(
-            target_file=None, # or call apply_last_dry_run directly
-            files=None
-        )
         from patchitright_mcp.patch_file import apply_last_dry_run
         res_applied = apply_last_dry_run(run_id)
         assert res_applied["success"] is True
@@ -847,4 +839,314 @@ class TestSnapshotOptimisticLocking:
             res = execute_file_plan(pfs, tx, origs, mods, dry_run=False)
             assert "Failed to prepare transaction backups" in res["error"]
         assert not sentinel.exists()
+
+
+class TestBoundedParallelPhase2AndCancellation:
+    """Integration tests for parallel Phase 2 batching, cache_lock wiring, ordering, and cancellation guards."""
+
+    def test_large_mixed_py_ts_batch_glob_skip_and_monolith_cut_source(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        pkg = tmp_path / "pkg"
+        pkg.mkdir()
+
+        # 1. 12-file mixed .py/.ts target_glob with skip_unmatched=True
+        py_files = []
+        ts_files = []
+        for i in range(6):
+            pf = pkg / f"mod_{i:02d}.py"
+            if i < 4:
+                pf.write_text(f"def fn_{i}() -> int:\n    return OLD_VAL + {i}\n", encoding="utf-8")
+            else:
+                pf.write_text(f"def untouched_{i}() -> int:\n    return {i}\n", encoding="utf-8")
+            py_files.append(pf)
+
+            tf = pkg / f"comp_{i:02d}.ts"
+            if i < 4:
+                tf.write_text(f"export function comp{i}(x: number): number {{\n  return OLD_VAL + x + {i};\n}}\n", encoding="utf-8")
+            else:
+                tf.write_text(f"export function keep{i}(x: number): number {{\n  return x + {i};\n}}\n", encoding="utf-8")
+            ts_files.append(tf)
+
+        glob_res = patch_file(
+            target_glob=str(pkg / "*.*"),
+            search_content="OLD_VAL",
+            replace_content="NEW_VAL",
+            skip_unmatched=True,
+        )
+        assert glob_res["success"] is True
+        expected_modified = sorted(
+            [os.path.normpath(str(p)) for p in (*py_files[:4], *ts_files[:4])]
+        )
+        assert [m["target_file"] for m in glob_res["modified_files"]] == expected_modified
+        assert len(glob_res["skipped_files"]) == 4
+        for i in range(4):
+            assert "NEW_VAL" in py_files[i].read_text(encoding="utf-8")
+            assert "NEW_VAL" in ts_files[i].read_text(encoding="utf-8")
+
+        # 2. 11-item mixed .py/.ts batch with monolith cut_source split
+        monolith = tmp_path / "monolith.ts"
+        monolith.write_text(
+            "export function keepA(): number {\n  return 1;\n}\n\n"
+            "export function extractedB(): number {\n  return 2;\n}\n",
+            encoding="utf-8",
+        )
+        extracted_target = tmp_path / "extracted_b.ts"
+
+        batch_items = [
+            {
+                "target_file": str(extracted_target),
+                "action": "write",
+                "source_file": str(monolith),
+                "source_symbol": "extractedB",
+                "cut_source": True,
+            },
+        ]
+        for i in range(5):
+            batch_items.append({
+                "target_file": str(py_files[i]),
+                "action": "patch",
+                "search_content": f"return {'NEW_VAL + ' if i < 4 else ''}{i}",
+                "replace_content": f"return {i + 100}",
+            })
+            batch_items.append({
+                "target_file": str(ts_files[i]),
+                "action": "patch",
+                "search_content": f"return {'NEW_VAL + ' if i < 4 else ''}x + {i};",
+                "replace_content": f"return x + {i + 100};",
+            })
+
+        mixed_res = patch_file(files=batch_items)
+        assert mixed_res["success"] is True
+        assert "extractedB" in extracted_target.read_text(encoding="utf-8")
+        monolith_after = monolith.read_text(encoding="utf-8")
+        assert "keepA" in monolith_after
+        assert "extractedB" not in monolith_after
+        # Deterministic ordering: extracted_target, then alternating py/ts, then standalone cut monolith
+        expected_order = [os.path.normpath(item["target_file"]) for item in batch_items] + [
+            os.path.normpath(str(monolith))
+        ]
+        assert [m["target_file"] for m in mixed_res["modified_files"]] == expected_order
+
+    def test_cache_lock_propagated_across_patch_write_delete_and_none_for_single_file(self, tmp_path, monkeypatch):
+        import patchitright_mcp.patch_file as patch_file_mod
+
+        monkeypatch.chdir(tmp_path)
+        f_patch = tmp_path / "p.py"
+        f_del = tmp_path / "d.py"
+        f_write = tmp_path / "w.py"
+        f_patch.write_text("a = 1\n", encoding="utf-8")
+        f_del.write_text("b = 2\n", encoding="utf-8")
+
+        orig_read_snapshot = patch_file_mod.read_file_snapshot
+        seen_locks: list[object] = []
+
+        def _spy_read_snapshot(*args, **kwargs):
+            seen_locks.append(kwargs.get("cache_lock"))
+            return orig_read_snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(patch_file_mod, "read_file_snapshot", _spy_read_snapshot)
+
+        # (a) Mixed files[] batch covering action="patch", "write", "delete"
+        batch_res = patch_file(
+            files=[
+                {"target_file": str(f_patch), "action": "patch", "search_content": "a = 1", "replace_content": "a = 2"},
+                {"target_file": str(f_write), "action": "write", "code_content": "c = 3\n"},
+                {"target_file": str(f_del), "action": "delete"},
+            ]
+        )
+        assert batch_res["success"] is True
+        assert len(seen_locks) == 3
+        assert all(lk is not None for lk in seen_locks)
+        assert len({id(lk) for lk in seen_locks}) == 1
+
+        # (b) Single-file patch_file passes cache_lock=None
+        seen_locks.clear()
+        single_res = patch_file(
+            target_file=str(f_patch),
+            search_content="a = 2",
+            replace_content="a = 3",
+        )
+        assert single_res["success"] is True
+        assert seen_locks == [None]
+
+    def test_deterministic_lowest_file_index_error_when_higher_index_fails_first(self, tmp_path, monkeypatch):
+        import threading
+        import patchitright_mcp.patch_file as patch_file_mod
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(os, "cpu_count", lambda: 4)
+
+        files = []
+        for i in range(5):
+            fp = tmp_path / f"f{i}.py"
+            fp.write_text(f"val = {i}\n", encoding="utf-8")
+            files.append(fp)
+
+        idx4_failed = threading.Event()
+        orig_proc = patch_file_mod._process_single_file_in_memory
+        f1_norm = os.path.normpath(str(files[1]))
+        f4_norm = os.path.normpath(str(files[4]))
+
+        def _sync_proc(*args, **kwargs):
+            tf = kwargs.get("target_file")
+            if tf == f4_norm:
+                res = orig_proc(*args, **kwargs)
+                idx4_failed.set()
+                return res
+            if tf == f1_norm:
+                assert idx4_failed.wait(timeout=5.0) is True
+            return orig_proc(*args, **kwargs)
+
+        monkeypatch.setattr(patch_file_mod, "_process_single_file_in_memory", _sync_proc)
+
+        res = patch_file(
+            files=[
+                {"target_file": str(files[0]), "search_content": "val = 0", "replace_content": "val = 10"},
+                {"target_file": str(files[1]), "search_content": "MISSING_1", "replace_content": "val = 11"},
+                {"target_file": str(files[2]), "search_content": "val = 2", "replace_content": "val = 12"},
+                {"target_file": str(files[3]), "search_content": "val = 3", "replace_content": "val = 13"},
+                {"target_file": str(files[4]), "search_content": "MISSING_4", "replace_content": "val = 14"},
+            ]
+        )
+
+        assert "error" in res
+        assert res["file_index"] == 1
+        assert res["target_file"] == f1_norm
+        # Zero files modified on disk
+        for i, fp in enumerate(files):
+            assert fp.read_text(encoding="utf-8") == f"val = {i}\n"
+
+    def test_cancelled_batch_with_skip_unmatched_returns_cancelled_not_all_skipped(self, tmp_path, monkeypatch):
+        import threading
+        import patchitright_mcp.patch_file as patch_file_mod
+        from patchitright_mcp.batch_runner import BatchSkipped
+        from patchitright_mcp.retry_stash import set_current_cancel_event
+
+        monkeypatch.chdir(tmp_path)
+        f1 = tmp_path / "a.py"
+        f2 = tmp_path / "b.py"
+        f1.write_text("x = 1\n", encoding="utf-8")
+        f2.write_text("y = 2\n", encoding="utf-8")
+
+        cancel_event = threading.Event()
+        orig_run_batch = patch_file_mod.run_batch_items
+
+        def _cancel_after_batch(*args, **kwargs):
+            outcomes = orig_run_batch(*args, **kwargs)
+            assert len(outcomes) == 2 and all(isinstance(o, BatchSkipped) for o in outcomes)
+            cancel_event.set()
+            return outcomes
+
+        monkeypatch.setattr(patch_file_mod, "run_batch_items", _cancel_after_batch)
+
+        try:
+            set_current_cancel_event(cancel_event)
+            res = patch_file(
+                target_files=[str(f1), str(f2)],
+                search_content="NON_EXISTENT",
+                replace_content="X",
+                skip_unmatched=True,
+            )
+        finally:
+            set_current_cancel_event(None)
+
+        assert not res.get("success")
+        assert "success" not in res
+        assert "error" in res
+        assert "Operation cancelled after timeout." in res["error"]
+        assert "all files skipped" not in res["error"]
+
+    def test_append_source_mutations_entry_and_per_iteration_cancellation_guards(self, tmp_path, monkeypatch):
+        import threading
+        import patchitright_mcp.patch_file as patch_file_mod
+        from patchitright_mcp.patch_file import write_file
+        from patchitright_mcp.retry_stash import set_current_cancel_event
+
+        monkeypatch.chdir(tmp_path)
+
+        # 1. Entry guard via single-file write_file(..., cut_source=True)
+        src1 = tmp_path / "src1.py"
+        src1.write_text("def a():\n    return 1\n\ndef b():\n    return 2\n", encoding="utf-8")
+        dst1 = tmp_path / "dst1.py"
+
+        cancel_entry = threading.Event()
+        orig_validate = patch_file_mod.validate_source_mutations
+
+        def _set_before_append(*args, **kwargs):
+            err = orig_validate(*args, **kwargs)
+            cancel_entry.set()
+            return err
+
+        monkeypatch.setattr(patch_file_mod, "validate_source_mutations", _set_before_append)
+
+        with patch.object(
+            patch_file_mod,
+            "_process_single_file_in_memory",
+            wraps=patch_file_mod._process_single_file_in_memory,
+        ) as spy_proc:
+            try:
+                set_current_cancel_event(cancel_entry)
+                res_entry = write_file(
+                    target_file=str(dst1),
+                    source_file=str(src1),
+                    source_symbol="a",
+                    cut_source=True,
+                )
+            finally:
+                set_current_cancel_event(None)
+
+            assert "Operation cancelled after timeout." in res_entry["error"]
+            assert spy_proc.call_count == 0
+            assert not dst1.exists()
+
+        # Restore validate_source_mutations for test 2
+        monkeypatch.setattr(patch_file_mod, "validate_source_mutations", orig_validate)
+
+        # 2. Per-iteration guard across 2 distinct source_path entries in _append_source_mutations
+        src2 = tmp_path / "src2.py"
+        src2.write_text("def c():\n    return 3\n\ndef d():\n    return 4\n", encoding="utf-8")
+        dst2 = tmp_path / "dst2.py"
+        dst3 = tmp_path / "dst3.py"
+
+        cancel_iter = threading.Event()
+        orig_proc = patch_file_mod._process_single_file_in_memory
+        call_count = 0
+
+        def _cancel_on_first_cut(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            res = orig_proc(*args, **kwargs)
+            if call_count == 1:
+                cancel_iter.set()
+            return res
+
+        monkeypatch.setattr(patch_file_mod, "_process_single_file_in_memory", _cancel_on_first_cut)
+
+        try:
+            set_current_cancel_event(cancel_iter)
+            res_iter = patch_file(
+                files=[
+                    {
+                        "target_file": str(dst2),
+                        "action": "write",
+                        "source_file": str(src1),
+                        "source_symbol": "a",
+                        "cut_source": True,
+                    },
+                    {
+                        "target_file": str(dst3),
+                        "action": "write",
+                        "source_file": str(src2),
+                        "source_symbol": "c",
+                        "cut_source": True,
+                    },
+                ]
+            )
+        finally:
+            set_current_cancel_event(None)
+
+        assert "Operation cancelled after timeout." in res_iter["error"]
+        assert call_count == 1
+        assert not dst2.exists()
+        assert not dst3.exists()
 
