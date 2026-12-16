@@ -167,12 +167,12 @@ def resolve_source_slice(
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
 ) -> tuple[Optional[ResolvedSource], Optional[dict]]:
     """Load source_file and optionally extract a guarded line range or AST symbol slice."""
-    norm_source = os.path.normpath(source_file)
     try:
-        source_path = workspace.resolve_safe_path(norm_source)
+        source_path = workspace.resolve_safe_path(source_file)
     except ValueError as err:
         from .diagnostics import _handle_patch_file_value_error
-        return None, _handle_patch_file_value_error(err, norm_source)
+        return None, _handle_patch_file_value_error(err, source_file)
+    norm_source = os.path.normpath(source_file)
 
     if not source_path.exists():
         return None, {"error": f"Source file not found at {source_path}.", "target_file": norm_source}

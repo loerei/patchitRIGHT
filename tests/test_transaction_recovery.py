@@ -1056,3 +1056,78 @@ def test_startup_recovery_recovers_dead_pid_fallback_and_skips_live_pid(tmp_path
     assert not dead_tx.exists()
     assert live_target.read_text(encoding="utf-8") == "in-flight\n"
     assert live_tx.exists()
+
+
+def test_restore_and_startup_recovery_support_consecutive_dot_filenames(tmp_path):
+    """Backup restore and startup recovery succeed on valid filenames containing '..'."""
+    ws = tmp_path / "ws_dots"
+    ws.mkdir()
+
+    dot_file = ws / "dir..v2" / "foo..bar.ts"
+    dot_file.parent.mkdir(parents=True)
+    dot_file.write_text("original dot content\n", encoding="utf-8")
+
+    # 1. _restore_from_backup_file restores foo..bar.ts cleanly
+    tx = FileTransaction(ws)
+    tx.register_file(dot_file)
+    tx.write_backups()
+    dot_file.write_text("corrupted\n", encoding="utf-8")
+    bak_path = tx._get_backup_path(dot_file)
+    assert tx._restore_from_backup_file(bak_path, dot_file) is True
+    assert dot_file.read_text(encoding="utf-8") == "original dot content\n"
+
+    # 2. run_startup_recovery restores foo..bar.ts and removes .missing marker for created..file.ts
+    dot_file.write_text("corrupted during crash\n", encoding="utf-8")
+    created_dot = ws / "dir..v2" / "created..file.ts"
+    created_dot.write_text("crashed partial\n", encoding="utf-8")
+    missing_marker = Path(str(tx._get_backup_path(created_dot)) + FileTransaction.MISSING_MARKER_SUFFIX)
+    missing_marker.parent.mkdir(parents=True, exist_ok=True)
+    missing_marker.write_bytes(b"")
+
+    now = time.time()
+    for p in (dot_file, bak_path, created_dot, missing_marker):
+        os.utime(p, (now, now))
+
+    FileTransaction.run_startup_recovery(ws)
+    assert dot_file.read_text(encoding="utf-8") == "original dot content\n"
+    assert not created_dot.exists()
+    assert not (ws / FileTransaction.BACKUP_DIR).exists()
+
+
+def test_restore_guards_reject_mid_path_traversal_and_symlinks_before_resolve(tmp_path):
+    """_restore_from_backup_file and _restore_single_backup reject '..' segments and symlinks before resolve()."""
+    ws = tmp_path / "ws_guard"
+    (ws / "sub").mkdir(parents=True)
+
+    seed = ws / "seed.txt"
+    seed.write_text("BACKUP_PAYLOAD\n", encoding="utf-8")
+    victim = ws / "victim.txt"
+    victim.write_text("ORIGINAL_VICTIM\n", encoding="utf-8")
+
+    tx = FileTransaction(ws)
+    tx.register_file(seed)
+    tx.write_backups()
+    seed_bak = tx._get_backup_path(seed)
+
+    # 1. Mid-path traversal in target_path rejected before .resolve()
+    traversal_target = Path(f"{ws}/sub/../victim.txt")
+    assert tx._restore_from_backup_file(seed_bak, traversal_target) is False
+    assert victim.read_text(encoding="utf-8") == "ORIGINAL_VICTIM\n"
+
+    # 2. Mid-path traversal in backup_path rejected before .resolve()
+    traversal_bak = Path(f"{seed_bak.parent}/nested/../{seed_bak.name}")
+    assert tx._restore_from_backup_file(traversal_bak, victim) is False
+    assert victim.read_text(encoding="utf-8") == "ORIGINAL_VICTIM\n"
+
+    # 3. _restore_single_backup rejects traversal in bak_path as well as target_path
+    FileTransaction._restore_single_backup(traversal_bak, victim, tx.backup_root, allowed_target_root=ws)
+    assert victim.read_text(encoding="utf-8") == "ORIGINAL_VICTIM\n"
+
+    # 4. Symlinked target_path rejected in _restore_from_backup_file
+    link_target = ws / "link_victim.txt"
+    try:
+        link_target.symlink_to(victim)
+    except OSError:
+        return
+    assert tx._restore_from_backup_file(seed_bak, link_target) is False
+    assert victim.read_text(encoding="utf-8") == "ORIGINAL_VICTIM\n"
