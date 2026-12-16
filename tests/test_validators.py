@@ -516,6 +516,15 @@ def test_js_ts_lint_windows_cmd_safety_and_sanitization(monkeypatch):
         assert kwargs.get("errors") == "replace"
         assert any("sanitized stdin-file-path to stdin.ts" in call.args[0] for call in mock_log.call_args_list)
 
+        # 2b. Adversarial filename with .jsonc extension -> sanitized to stdin.jsonc
+        val.lint('{"a": 1}\n', "a&calc.jsonc")
+        cmd, kwargs = mock_run.call_args.args[0], mock_run.call_args.kwargs
+        assert cmd == [r"C:\tools\biome.cmd", "check", "--stdin-file-path=stdin.jsonc"]
+        assert kwargs.get("shell", False) is False
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("errors") == "replace"
+        assert any("sanitized stdin-file-path to stdin.jsonc" in call.args[0] for call in mock_log.call_args_list)
+
         # 3. Extensionless adversarial filename -> sanitized to stdin.js
         val.lint("const a = 1;\n", "a&calc")
         cmd = mock_run.call_args.args[0]
@@ -1280,6 +1289,48 @@ class TestValidateNewFirstAndYamlLoader:
                 spy_toml.reset_mock()
                 tval.validate('a = [1\n', "config.toml", original_content='b = [2\n')
                 assert spy_toml.call_count == 2
+
+
+def test_validation_service_jsonc_json5_routing_fastpath_and_linter_suggestions():
+    from patchitright_mcp.self_mod_safety import _get_linter_suggestion
+    from patchitright_mcp.validators import config_files
+
+    service = ValidationService()
+    valid_jsonc = '{\n  // comment\n  "a": 1,\n}'
+    valid_json5 = "{ key: 'value', }"
+
+    # Case-insensitive .jsonc and .json5 routing with trailing commas before '}'
+    for fname in ("tsconfig.jsonc", "TSCONFIG.JSONC"):
+        service.validate_file(fname, valid_jsonc)
+        with pytest.raises(SyntaxValidationError):
+            service.validate_file(fname, '{"a": }')
+
+    for fname in ("config.json5", "CONFIG.JSON5"):
+        service.validate_file(fname, valid_json5)
+        with pytest.raises(SyntaxValidationError):
+            service.validate_file(fname, "{ key: }")
+
+    # Negative control: standard .json still rejects trailing commas
+    with pytest.raises(SyntaxValidationError):
+        service.validate_file("config.json", '{"a": 1,}')
+
+    # C-accelerated json.loads fast-path bypasses pure-Python json5.loads on comment-free payloads
+    assert config_files.json5 is not None
+    orig_json5_loads = config_files.json5.loads
+    with patch("patchitright_mcp.validators.config_files.json5.loads", side_effect=orig_json5_loads) as spy_json5:
+        for fname in ("tsconfig.jsonc", "TSCONFIG.JSONC", "config.json5", "CONFIG.JSON5"):
+            service.validate_file(fname, '{"compilerOptions": {"strict": true}}')
+        assert spy_json5.call_count == 0
+
+        # Commented / trailing-comma .jsonc falls back to json5.loads
+        service.validate_file("tsconfig.jsonc", valid_jsonc)
+        assert spy_json5.call_count == 1
+
+    # Symmetrical Biome linter suggestions for JS/TS/JSONC/JSON5 extensions
+    for ext in (".jsonc", ".json5", ".mjs", ".cjs", ".mts", ".cts"):
+        suggestion = _get_linter_suggestion(f"project/file{ext}")
+        assert "@biomejs/biome" in suggestion
+
 
 
 

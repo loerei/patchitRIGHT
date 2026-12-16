@@ -5,7 +5,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Optional, Union
 from .fs_atomic import atomic_write_text
@@ -76,7 +75,7 @@ def trigger_jcodemunch_sync(file_paths: Union[Path, list[Path]], storage_path: O
 def _get_linter_suggestion(target_file: str) -> str:
     """Get formatting/linter recommendation based on target file extension."""
     suffix = Path(target_file).suffix.lower()
-    if suffix in (".js", ".ts", ".jsx", ".tsx", ".json"):
+    if suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".json", ".jsonc", ".json5"):
         return "You can run `npx --offline @biomejs/biome check --write` on this file to automatically fix lint/format warnings."
     elif suffix == ".py":
         return "You can run `ruff check --fix` on this file to automatically fix lint warnings."

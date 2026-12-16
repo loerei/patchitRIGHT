@@ -24,6 +24,8 @@ class ValidationService:
             ".jsx": JsTsValidator,
             ".tsx": JsTsValidator,
             ".json": JsonValidator,
+            ".jsonc": JsonValidator,
+            ".json5": JsonValidator,
             ".toml": TomlValidator,
             ".yaml": YamlValidator,
             ".yml": YamlValidator,

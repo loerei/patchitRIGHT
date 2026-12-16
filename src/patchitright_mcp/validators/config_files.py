@@ -21,10 +21,13 @@ class JsonValidator(BaseValidator):
     """Validator adapter for JSON and JSONC files using the spec-compliant json5 parser (or json fallback)."""
 
     def _parse_content(self, text: str, filename: str):
-        if filename.endswith((".jsonc", ".json5")):
-            if json5 is not None:
-                return json5.loads(text)
-            return json.loads(text)
+        if filename.lower().endswith((".jsonc", ".json5")):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                if json5 is not None:
+                    return json5.loads(text)
+                raise
         try:
             return json.loads(text)
         except json.JSONDecodeError as e:
