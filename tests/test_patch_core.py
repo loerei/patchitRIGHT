@@ -1,15 +1,10 @@
 """Tests for core patch operations, AST scopes, and line filters."""
 
-from pathlib import Path
-import os
-import json
+import ast
 import pytest
 from unittest.mock import patch
 
-from patchitright_mcp.patch_file import patch_file, batch_patch_files, run_startup_recovery
-from patchitright_mcp.engine import PatchEngine
-from patchitright_mcp.dry_run import apply_last_dry_run
-from patchitright_mcp.run_cache import get_cache
+from patchitright_mcp.patch_file import patch_file
 
 
 class TestPatchCore:
@@ -1056,3 +1051,192 @@ class TestSymbolScopeCore:
         assert app_file.read_text() == "def add(a, b):\n    return a + b\n"
 
 
+
+
+def test_multi_hunk_python_replacements_ast_parse_budget_and_parity(tmp_path, monkeypatch):
+    """15-hunk Python replacements must stay within <= 4 ast.parse calls while keeping omission parity."""
+    monkeypatch.delenv("PATCHITRIGHT_IGNORE_WARNINGS", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    app_file = tmp_path / "multi_hunk.py"
+    lines = [
+        "def fn_omit():",
+        "    omitted_target = 100",
+        "    return omitted_target + preexisting_unbound",
+        "",
+        "def fn_move_source():",
+        "    moved_target = 1",
+        "    return 1",
+        "",
+        "def fn_move_dest():",
+        "    return moved_target",
+        "",
+    ]
+    for i in range(13):
+        lines.append(f"def helper_{i}():")
+        lines.append(f"    return {i}")
+        lines.append("")
+    app_file.write_text("\n".join(lines))
+
+    replacements = [
+        {"search_content": "    omitted_target = 100\n", "replace_content": "    # removed\n"},
+        {"search_content": "    moved_target = 1\n", "replace_content": "    # moved away\n"},
+        {"search_content": "    return moved_target\n", "replace_content": "    moved_target = 2\n    return moved_target\n"},
+    ]
+    for i in range(12):
+        replacements.append({
+            "search_content": f"def helper_{i}():\n    return {i}",
+            "replace_content": f"def helper_{i}():\n    return {i + 100}",
+        })
+    assert len(replacements) == 15
+
+    real_parse = ast.parse
+    parse_calls = 0
+
+    def counting_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+    res = patch_file(
+        target_file=str(app_file),
+        replacements=replacements,
+        dry_run=False,
+    )
+    assert res["success"] is True
+    assert parse_calls <= 4
+    warnings = res.get("warnings", [])
+    assert any("Symbol Omission Alert: 'omitted_target'" in w for w in warnings)
+    assert not any("Symbol Omission Alert: 'moved_target'" in w for w in warnings)
+    assert not any("Symbol Omission Alert: 'preexisting_unbound'" in w for w in warnings)
+
+
+def test_multi_hunk_bypass_validation_syntax_error_fallback_no_type_error(tmp_path, monkeypatch):
+    """bypass_validation=True with syntax error must fall back cleanly without TypeError."""
+    monkeypatch.delenv("PATCHITRIGHT_IGNORE_WARNINGS", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    app_file = tmp_path / "broken_multi.py"
+    app_file.write_text(
+        "def first_fn():\n"
+        "    dropped_sym = 1\n"
+        "    return dropped_sym\n"
+        "\n"
+        "def second_fn():\n"
+        "    return 2\n"
+    )
+    res = patch_file(
+        target_file=str(app_file),
+        replacements=[
+            {"search_content": "    dropped_sym = 1\n", "replace_content": "    # removed\n"},
+            {"search_content": "def second_fn():", "replace_content": "def second_fn(:"},
+        ],
+        dry_run=False,
+        bypass_validation=True,
+    )
+    assert res["success"] is True
+    warnings = res.get("warnings", [])
+    assert any("Symbol Omission Alert: 'dropped_sym'" in w for w in warnings)
+
+
+def test_apply_patch_content_net_omission_seam_py_and_jsts(monkeypatch):
+    """_apply_patch_content encapsulates Python/JS/TS omission dispatch via detect_net_omitted_symbols."""
+    from patchitright_mcp import patch_applier, symbol_checker
+
+    monkeypatch.delenv("PATCHITRIGHT_IGNORE_WARNINGS", raising=False)
+    assert not hasattr(patch_applier, "_detect_python_omitted_symbols")
+
+    real_extract_net = symbol_checker.extract_net_diff_declarations
+    extract_calls = 0
+
+    def counting_extract_net(patch_content: str, filename: str) -> set[str]:
+        nonlocal extract_calls
+        extract_calls += 1
+        return real_extract_net(patch_content, filename)
+
+    monkeypatch.setattr(symbol_checker, "extract_net_diff_declarations", counting_extract_net)
+
+    # 1. Valid .py unified diff: factory called 0 times, pre-existing unbound suppressed, omission caught
+    py_orig = (
+        "def run():\n"
+        "    helper_val = 1\n"
+        "    return helper_val + already_unbound\n"
+    )
+    py_diff = (
+        "--- a/mod.py\n"
+        "+++ b/mod.py\n"
+        "@@ -1,3 +1,2 @@\n"
+        " def run():\n"
+        "-    helper_val = 1\n"
+        "     return helper_val + already_unbound\n"
+    )
+    _, _, py_warnings, _, py_err, _ = patch_applier._apply_patch_content(
+        py_orig, "mod.py", py_diff, bypass_validation=True
+    )
+    assert py_err is None
+    assert extract_calls == 0
+    assert any("Symbol Omission Alert: 'helper_val'" in w for w in py_warnings)
+    assert not any("Symbol Omission Alert: 'already_unbound'" in w for w in py_warnings)
+
+    # 2. Broken .py original_content repaired into clean multi-scope file -> factory called once + after_tree LEGB
+    py_broken_orig = (
+        "def func_a(:\n"
+        "    helper_val = 1\n"
+        "    return helper_val\n"
+        "\n"
+        "def func_b():\n"
+        "    helper_val = 2\n"
+        "    return helper_val\n"
+    )
+    py_repair_diff = (
+        "--- a/mod.py\n"
+        "+++ b/mod.py\n"
+        "@@ -1,3 +1,2 @@\n"
+        "-def func_a(:\n"
+        "-    helper_val = 1\n"
+        "+def func_a():\n"
+        "     return helper_val\n"
+    )
+    _, _, legb_warnings, _, legb_err, _ = patch_applier._apply_patch_content(
+        py_broken_orig, "mod.py", py_repair_diff, bypass_validation=True
+    )
+    assert legb_err is None
+    assert extract_calls == 1
+    assert len(legb_warnings) == 1
+    assert "Symbol Omission Alert: 'helper_val'" in legb_warnings[0]
+
+    # 3. JS/TS unified diff deleting const helperVal = 1 -> factory called once, alert emitted
+    extract_calls = 0
+    ts_orig = "const helperVal = 1;\nconsole.log(helperVal);\n"
+    ts_del_diff = (
+        "--- a/app.ts\n"
+        "+++ b/app.ts\n"
+        "@@ -1,2 +1,1 @@\n"
+        "-const helperVal = 1;\n"
+        " console.log(helperVal);\n"
+    )
+    _, _, ts_warnings, _, ts_err, _ = patch_applier._apply_patch_content(
+        ts_orig, "app.ts", ts_del_diff, bypass_validation=True
+    )
+    assert ts_err is None
+    assert extract_calls == 1
+    assert any("Symbol Omission Alert: 'helperVal'" in w for w in ts_warnings)
+
+    # 4. JS/TS unified diff moving/re-declaring const helperVal = 2 in another hunk -> no alert
+    ts_move_orig = "const helperVal = 1;\nconst middle = 0;\nconsole.log(helperVal + middle);\n"
+    ts_move_diff = (
+        "--- a/app.ts\n"
+        "+++ b/app.ts\n"
+        "@@ -1,1 +1,0 @@\n"
+        "-const helperVal = 1;\n"
+        "@@ -3,1 +2,2 @@\n"
+        "+const helperVal = 2;\n"
+        " console.log(helperVal + middle);\n"
+    )
+    _, _, ts_move_warnings, _, ts_move_err, _ = patch_applier._apply_patch_content(
+        ts_move_orig, "app.ts", ts_move_diff, bypass_validation=True
+    )
+    assert ts_move_err is None
+    assert ts_move_warnings == []
+    assert not any("Symbol Omission Alert" in w for w in ts_move_warnings)
