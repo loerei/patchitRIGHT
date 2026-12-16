@@ -976,3 +976,52 @@ def test_extract_declarations_py_null_byte_value_error_fallback():
     decls = extract_declarations("def valid_fn():\n    kept_var = 1\x00\n", "null_byte.py")
     assert "valid_fn" in decls
     assert "kept_var" in decls
+
+
+def test_detect_net_omitted_symbols_single_mask_pass_jsts(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    real_mask = symbol_checker.mask_comments_and_strings
+
+    class _MaskSpy:
+        def __init__(self):
+            self.call_count = 0
+
+        def __call__(self, content: str, filename: str) -> str:
+            self.call_count += 1
+            return real_mask(content, filename)
+
+    mask_spy = _MaskSpy()
+    monkeypatch.setattr(symbol_checker, "mask_comments_and_strings", mask_spy)
+
+    patched_content = (
+        "const keptVal = 10;\n"
+        "// helperVal in comment should not count\n"
+        "export function run() {\n"
+        "    return keptVal + helperVal;\n"
+        "}\n"
+    )
+    warnings = detect_net_omitted_symbols(
+        patched_content=patched_content,
+        deleted_symbols={"helperVal"},
+        filename="app.ts",
+    )
+    assert mask_spy.call_count == 1
+    assert len(warnings) == 1
+    assert "Symbol Omission Alert: 'helperVal'" in warnings[0]
+
+
+def test_detect_net_omitted_symbols_broken_python_indented_fallback():
+    patched_content = (
+        "    kept_val = 1\n"
+        "    def broken(:\n"
+        "        return omitted_val\n"
+    )
+    warnings = detect_net_omitted_symbols(
+        patched_content=patched_content,
+        deleted_symbols={"kept_val", "omitted_val"},
+        filename="broken.py",
+    )
+    assert len(warnings) == 1
+    assert "Symbol Omission Alert: 'omitted_val'" in warnings[0]
+    assert all("'kept_val'" not in w for w in warnings)

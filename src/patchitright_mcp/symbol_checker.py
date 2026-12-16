@@ -1046,12 +1046,16 @@ def detect_net_omitted_symbols(
                     )
             return warnings
 
-    retained_symbols = extract_declarations(norm_patched, filename)
+    patched_masked: str | None = None
+    if ext != ".py":
+        patched_masked = mask_comments_and_strings(norm_patched, filename)
+    retained_symbols = extract_declarations(norm_patched, filename, _masked_content=patched_masked)
     omitted_symbols = deleted_symbols - retained_symbols
     if not omitted_symbols:
         return []
 
-    patched_masked = mask_comments_and_strings(norm_patched, filename)
+    if patched_masked is None:
+        patched_masked = mask_comments_and_strings(norm_patched, filename)
     patched_lines = patched_masked.splitlines()
 
     warnings = []
