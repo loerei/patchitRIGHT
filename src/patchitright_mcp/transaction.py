@@ -1,12 +1,15 @@
+from __future__ import annotations
+
 import errno
 import os
 import shutil
 import hashlib
 import sys
 import uuid
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional, Union
+from typing import Any, Mapping, Optional, Union
 
 from .fs_atomic import atomic_write_bytes, atomic_write_text
 from .workspace import has_traversal_segment
@@ -105,6 +108,7 @@ def read_file_snapshot(
     *,
     allow_binary: bool = False,
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
 ) -> tuple[Optional[FileSnapshot], Optional[dict]]:
     """Read raw bytes once (cached by normcase resolved path) and project per caller's allow_binary mode."""
     try:
@@ -113,8 +117,16 @@ def read_file_snapshot(
     except OSError as e:
         return None, {"error": f"Failed to read file: {e}"}
 
-    if raw_bytes_cache is not None and norm_key in raw_bytes_cache:
-        raw_bytes = raw_bytes_cache[norm_key]
+    cached: Any = _UNSET
+    if raw_bytes_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                cached = raw_bytes_cache.get(norm_key, _UNSET)
+        else:
+            cached = raw_bytes_cache.get(norm_key, _UNSET)
+
+    if cached is not _UNSET:
+        raw_bytes: Optional[bytes] = cached
     else:
         try:
             raw_bytes = resolved.read_bytes()
@@ -123,7 +135,11 @@ def read_file_snapshot(
         except OSError as e:
             return None, {"error": f"Failed to read file: {e}"}
         if raw_bytes_cache is not None:
-            raw_bytes_cache[norm_key] = raw_bytes
+            if cache_lock is not None:
+                with cache_lock:
+                    raw_bytes = raw_bytes_cache.setdefault(norm_key, raw_bytes)
+            else:
+                raw_bytes = raw_bytes_cache.setdefault(norm_key, raw_bytes)
 
     if raw_bytes is None:
         return FileSnapshot(raw_bytes=None, content="", exists=False, is_binary=False), None

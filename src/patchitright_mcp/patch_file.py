@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -120,6 +121,7 @@ def _read_file_and_check_filters(
     folder_filter: Optional[str],
     file_filter: Optional[str],
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
 ) -> tuple[str, bool, Optional[bytes], Optional[dict]]:
     """Verify filters and read original file text content + raw byte snapshot."""
     filter_err = _check_path_filters(target_path, cwd, folder_filter, file_filter)
@@ -130,6 +132,7 @@ def _read_file_and_check_filters(
         target_path,
         allow_binary=False,
         raw_bytes_cache=raw_bytes_cache,
+        cache_lock=cache_lock,
     )
     if read_err:
         return "", True, None, read_err
@@ -346,6 +349,7 @@ def _execute_write_item(
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
     pre_resolved_source: Optional[ResolvedSource] = None,
     pre_prepared_item: Optional[dict[str, Any]] = None,
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict]]:
     """Prepare a single create/overwrite operation from code_content or source_file."""
     filter_err = _check_path_filters(target_path, cwd, item.get("folder_filter"), item.get("file_filter"))
@@ -356,6 +360,7 @@ def _execute_write_item(
         target_path,
         allow_binary=True,
         raw_bytes_cache=raw_bytes_cache,
+        cache_lock=cache_lock,
     )
     if read_err:
         return None, _create_error_response(f"Failed to read existing file: {read_err['error']}", target_file=target_file)
@@ -498,6 +503,7 @@ def _execute_delete_item(
     target_file: str,
     cwd: Path,
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict]]:
     """Prepare a transactional file deletion item."""
     filter_err = _check_path_filters(target_path, cwd, item.get("folder_filter"), item.get("file_filter"))
@@ -513,6 +519,7 @@ def _execute_delete_item(
         target_path,
         allow_binary=True,
         raw_bytes_cache=raw_bytes_cache,
+        cache_lock=cache_lock,
     )
     if read_err:
         return None, _create_error_response(
