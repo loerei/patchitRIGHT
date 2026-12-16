@@ -419,7 +419,7 @@ def test_yaml_validator_edge_cases():
         val.validate("key: val", "config.yaml")
 
     # 4. YAML without problem_mark (generic exception)
-    with patch("yaml.safe_load", side_effect=Exception("Generic YAML fail")):
+    with patch("yaml.load", side_effect=Exception("Generic YAML fail")):
         with pytest.raises(SyntaxValidationError) as exc:
             val.validate("key: val", "config.yaml")
         assert "Generic YAML fail" in str(exc.value)
@@ -1135,6 +1135,152 @@ def test_js_ts_lint_format_mode_state_matrix():
             )
             warnings_stdout = val.lint(code, "app.ts", ignore_codesmell=True)
             assert warnings_stdout == ["app.ts:1:1 Formatter would have printed..."]
+
+
+class TestValidateNewFirstAndYamlLoader:
+    """Validate-new-first matrix across Python, YAML (CSafeLoader/SafeLoader), JSON, and TOML."""
+
+    def test_yaml_validate_new_first_loader_selection_and_unsafe_tag_rejection(self, monkeypatch):
+        import yaml
+
+        val = YamlValidator()
+        orig_yaml_load = yaml.load
+        unsafe_payload = "!!python/object/apply:os.system ['echo pwned']"
+
+        modes = []
+        if hasattr(yaml, "CSafeLoader"):
+            modes.append(("csafeloader", yaml.CSafeLoader, False))
+        modes.append(("safeloader", yaml.SafeLoader, True))
+
+        for _label, expected_loader, delete_c_loader in modes:
+            if delete_c_loader:
+                monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+
+            seen_loaders = []
+
+            def _spy_yaml_load(stream, *args, **kwargs):
+                seen_loaders.append(kwargs.get("Loader"))
+                return orig_yaml_load(stream, *args, **kwargs)
+
+            with patch("yaml.load", side_effect=_spy_yaml_load) as spy_load:
+                # (a) Valid content + non-empty original_content -> 1 parse
+                val.validate("key: 1\n", "config.yaml", original_content="key: 0\n")
+                assert spy_load.call_count == 1
+
+                # (b) Invalid content + valid original_content -> 2 parses + SyntaxValidationError
+                spy_load.reset_mock()
+                with pytest.raises(SyntaxValidationError):
+                    val.validate("key: [unclosed\n", "config.yaml", original_content="key: 0\n")
+                assert spy_load.call_count == 2
+
+                # (c) Invalid content + invalid original_content -> 2 parses + silent return
+                spy_load.reset_mock()
+                val.validate("key: [unclosed\n", "config.yaml", original_content="bad: [also\n")
+                assert spy_load.call_count == 2
+
+                # (d1) Adversarial unsafe tag with empty original_content -> 1 parse + SyntaxValidationError
+                spy_load.reset_mock()
+                with pytest.raises(SyntaxValidationError):
+                    val.validate(unsafe_payload, "config.yaml", original_content="")
+                assert spy_load.call_count == 1
+
+                # (d2) Adversarial unsafe tag with valid original_content -> 2 parses + SyntaxValidationError
+                spy_load.reset_mock()
+                with pytest.raises(SyntaxValidationError):
+                    val.validate(unsafe_payload, "config.yaml", original_content="key: val\n")
+                assert spy_load.call_count == 2
+
+            assert seen_loaders
+            assert all(loader is expected_loader for loader in seen_loaders)
+
+    def test_python_validate_new_first_and_py310_null_byte_value_error(self):
+        from patchitright_mcp.validators import python as python_validator_mod
+
+        val = PythonValidator()
+        orig_ast_parse = python_validator_mod.ast.parse
+
+        with patch("patchitright_mcp.validators.python.ast.parse", side_effect=orig_ast_parse) as spy_parse:
+            # (a) Valid content + non-empty original_content -> 1 parse
+            val.validate("x = 1\n", "app.py", original_content="x = 0\n")
+            assert spy_parse.call_count == 1
+
+            # (b) Invalid content + valid original_content -> 2 parses + SyntaxValidationError
+            spy_parse.reset_mock()
+            with pytest.raises(SyntaxValidationError):
+                val.validate("def broken(:\n", "app.py", original_content="x = 0\n")
+            assert spy_parse.call_count == 2
+
+            # (c) Invalid content + invalid original_content -> 2 parses + silent return
+            spy_parse.reset_mock()
+            val.validate("def broken(:\n", "app.py", original_content="def also_broken(:\n")
+            assert spy_parse.call_count == 2
+
+        # Version-independent Python 3.10 null-byte ValueError handling
+        def _py310_null_byte_parse(src, *args, **kwargs):
+            if "\x00" in src:
+                raise ValueError("source code string cannot contain null bytes")
+            return orig_ast_parse(src, *args, **kwargs)
+
+        with patch("patchitright_mcp.validators.python.ast.parse", side_effect=_py310_null_byte_parse) as spy_parse:
+            # 1. Null byte in content, valid original_content -> SyntaxValidationError(line=None, column=None), 2 parses
+            with pytest.raises(SyntaxValidationError) as exc_info:
+                val.validate("x = 1\x00\n", "app.py", original_content="x = 1\n")
+            assert exc_info.value.filename == "app.py"
+            assert exc_info.value.line is None
+            assert exc_info.value.column is None
+            assert "null bytes" in str(exc_info.value)
+            assert spy_parse.call_count == 2
+
+            # 2. Null byte in BOTH content and original_content -> silent return, +2 parses
+            val.validate("x = 1\x00\n", "app.py", original_content="y = 2\x00\n")
+            assert spy_parse.call_count == 4
+
+    def test_json_and_toml_validate_new_first_matrix(self):
+        from patchitright_mcp.validators import config_files
+
+        # JsonValidator with commented .jsonc payloads via json5.loads spy
+        assert config_files.json5 is not None
+        jval = JsonValidator()
+        orig_json5_loads = config_files.json5.loads
+        valid_jsonc = '{\n  // ok\n  "a": 1,\n}'
+        invalid_jsonc = '{\n  // bad\n  "a": \n}'
+
+        with patch("patchitright_mcp.validators.config_files.json5.loads", side_effect=orig_json5_loads) as spy_json5:
+            # (a) Valid content + non-empty original_content -> 1 parse
+            jval.validate(valid_jsonc, "tsconfig.jsonc", original_content=valid_jsonc)
+            assert spy_json5.call_count == 1
+
+            # (b) Invalid content + valid original_content -> 2 parses + SyntaxValidationError
+            spy_json5.reset_mock()
+            with pytest.raises(SyntaxValidationError):
+                jval.validate(invalid_jsonc, "tsconfig.jsonc", original_content=valid_jsonc)
+            assert spy_json5.call_count == 2
+
+            # (c) Invalid content + invalid original_content -> 2 parses + silent return
+            spy_json5.reset_mock()
+            jval.validate(invalid_jsonc, "tsconfig.jsonc", original_content=invalid_jsonc)
+            assert spy_json5.call_count == 2
+
+        # TomlValidator via tomllib.loads spy
+        if config_files.tomllib is not None:
+            tval = TomlValidator()
+            orig_toml_loads = config_files.tomllib.loads
+            with patch("patchitright_mcp.validators.config_files.tomllib.loads", side_effect=orig_toml_loads) as spy_toml:
+                # (a) Valid content + non-empty original_content -> 1 parse
+                tval.validate('a = 1\n', "config.toml", original_content='a = 0\n')
+                assert spy_toml.call_count == 1
+
+                # (b) Invalid content + valid original_content -> 2 parses + SyntaxValidationError
+                spy_toml.reset_mock()
+                with pytest.raises(SyntaxValidationError):
+                    tval.validate('a = [1\n', "config.toml", original_content='a = 0\n')
+                assert spy_toml.call_count == 2
+
+                # (c) Invalid content + invalid original_content -> 2 parses + silent return
+                spy_toml.reset_mock()
+                tval.validate('a = [1\n', "config.toml", original_content='b = [2\n')
+                assert spy_toml.call_count == 2
+
 
 
 
