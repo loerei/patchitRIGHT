@@ -57,14 +57,362 @@ def is_supported_file(filename: str) -> bool:
     ext = Path(filename).suffix.lower()
     return ext in SUPPORTED_EXTENSIONS
 
-def _is_escaped(chars: list[str], idx: int) -> bool:
+_JS_TOKEN_RE = re.compile(r"//|/\*|['\"`]")
+_PY_TOKEN_RE = re.compile(
+    r'(?<![\w])(?:[rR]?[fFbB]|[fFbB][rR]|[rRuU])(?:"""|\'\'\'|["\'])|"""|\'\'\'|["\'#]'
+)
+_PY_FSTRING_START_RE = re.compile(
+    r'(?<![\w])(?:[rR]?[fF]|[fF][rR])(?:"""|\'\'\'|["\'])'
+)
+_NON_NL_RE = re.compile(r"[^\n]+")
+_JS_TEMPLATE_RE = re.compile(r"`|\$\{")
+_PY_FSTRING_DQ_RE = re.compile(r'["{]')
+_PY_FSTRING_SQ_RE = re.compile(r"['{]")
+_PY_FSTRING_TDQ_RE = re.compile(r'"""|\{')
+_PY_FSTRING_TSQ_RE = re.compile(r"'''|\{")
+_PY_FSTRING_INNER_RE: dict[str, re.Pattern[str]] = {
+    '"': _PY_FSTRING_DQ_RE,
+    "'": _PY_FSTRING_SQ_RE,
+    '"""': _PY_FSTRING_TDQ_RE,
+    "'''": _PY_FSTRING_TSQ_RE,
+}
+
+
+def _mask_span(seg: str) -> str:
+    if "\n" not in seg:
+        return " " * len(seg)
+    return _NON_NL_RE.sub(lambda m: " " * len(m.group(0)), seg)
+
+
+def _is_escaped(text: str, idx: int) -> bool:
     """Returns True if character at idx is preceded by an odd number of backslashes."""
     slash_count = 0
     k = idx - 1
-    while k >= 0 and chars[k] == '\\':
+    while k >= 0 and text[k] == "\\":
         slash_count += 1
         k -= 1
     return (slash_count % 2) != 0
+
+
+def _scan_interp_end(norm: str, start: int, is_python: bool) -> tuple[int, bool]:
+    """Iterative, O(N), zero-recursion scanner from '{' to matching '}'; returns (end_idx, closed)."""
+    n = len(norm)
+    j = start + 1
+
+    if is_python:
+        modes: list[str] = ["expr"]
+        depths: list[int] = [0]
+        fdelims: list[str] = []
+        while j < n and modes:
+            mode = modes[-1]
+            if mode == "fstr":
+                bm = _PY_FSTRING_INNER_RE[fdelims[-1]].search(norm, j)
+                if bm is None:
+                    return n, False
+                b_start, b_end = bm.span()
+                if norm[b_start] == "{":
+                    if b_start + 1 < n and norm[b_start + 1] == "{":
+                        j = b_start + 2
+                    else:
+                        modes.append("expr")
+                        depths.append(0)
+                        j = b_end
+                else:
+                    if _is_escaped(norm, b_start):
+                        j = b_start + 1
+                    else:
+                        modes.pop()
+                        depths.pop()
+                        fdelims.pop()
+                        j = b_end
+                continue
+
+            ch = norm[j]
+            if mode == "fmt":
+                if ch == "{":
+                    modes.append("expr")
+                    depths.append(0)
+                elif ch == "}":
+                    modes.pop()
+                    depths.pop()
+                j += 1
+                continue
+
+            if ch in ("f", "F", "r", "R"):
+                fm = _PY_FSTRING_START_RE.match(norm, j)
+                if fm is not None:
+                    ftok = fm.group(0)
+                    fdelim = ftok[-3:] if ftok.endswith(('"""', "'''")) else ftok[-1]
+                    modes.append("fstr")
+                    depths.append(0)
+                    fdelims.append(fdelim)
+                    j = fm.end()
+                    continue
+
+            if ch in ('"', "'"):
+                if norm.startswith('"""', j) or norm.startswith("'''", j):
+                    q3 = norm[j : j + 3]
+                    k = j + 3
+                    while k < n:
+                        close = norm.find(q3, k)
+                        if close == -1:
+                            return n, False
+                        if _is_escaped(norm, close):
+                            k = close + 1
+                            continue
+                        j = close + 3
+                        break
+                    else:
+                        return n, False
+                    continue
+                q = ch
+                j += 1
+                while j < n:
+                    q_idx = norm.find(q, j)
+                    if q_idx == -1:
+                        return n, False
+                    if _is_escaped(norm, q_idx):
+                        j = q_idx + 1
+                        continue
+                    j = q_idx + 1
+                    break
+                else:
+                    return n, False
+                continue
+
+            if ch == "#":
+                nl = norm.find("\n", j)
+                if nl == -1:
+                    return n, False
+                j = nl + 1
+                continue
+
+            if ch in ("(", "["):
+                depths[-1] += 1
+            elif ch in (")", "]"):
+                if depths[-1] > 0:
+                    depths[-1] -= 1
+            elif ch == ":" and mode == "expr" and depths[-1] == 0:
+                modes[-1] = "fmt"
+            elif ch == "{":
+                modes.append("dict")
+                depths.append(0)
+            elif ch == "}":
+                modes.pop()
+                depths.pop()
+            j += 1
+        return j, not modes
+
+    js_frames: list[str] = ["brace"]
+    while j < n and js_frames:
+        mode = js_frames[-1]
+        if mode == "template":
+            bm = _JS_TEMPLATE_RE.search(norm, j)
+            if bm is None:
+                return n, False
+            b_start, b_end = bm.span()
+            if norm[b_start] == "`":
+                if _is_escaped(norm, b_start):
+                    j = b_start + 1
+                else:
+                    js_frames.pop()
+                    j = b_end
+            else:
+                if _is_escaped(norm, b_start):
+                    j = b_end
+                else:
+                    js_frames.append("brace")
+                    j = b_end
+            continue
+
+        ch = norm[j]
+        if ch in ('"', "'"):
+            q = ch
+            j += 1
+            while j < n:
+                q_idx = norm.find(q, j)
+                if q_idx == -1:
+                    return n, False
+                if _is_escaped(norm, q_idx):
+                    j = q_idx + 1
+                    continue
+                j = q_idx + 1
+                break
+            else:
+                return n, False
+            continue
+        if ch == "/" and j + 1 < n:
+            nxt = norm[j + 1]
+            if nxt == "/":
+                nl = norm.find("\n", j + 2)
+                if nl == -1:
+                    return n, False
+                j = nl + 1
+                continue
+            if nxt == "*":
+                close = norm.find("*/", j + 2)
+                if close == -1:
+                    return n, False
+                j = close + 2
+                continue
+        if ch == "`":
+            js_frames.append("template")
+        elif ch == "{":
+            js_frames.append("brace")
+        elif ch == "}":
+            js_frames.pop()
+        j += 1
+    return j, not js_frames
+
+
+def _scan_comments_and_strings(norm: str, is_python: bool) -> tuple[str, bool]:
+    """
+    Strictly linear-time comment and string masking scanner preserving exact length and newlines.
+    Returns (masked_text, ended_in_unclosed_string).
+    """
+    n = len(norm)
+    token_re = _PY_TOKEN_RE if is_python else _JS_TOKEN_RE
+    out: list[str] = []
+    pos = 0
+    last = 0
+    ended_unclosed = False
+
+    while pos < n:
+        m = token_re.search(norm, pos)
+        if m is None:
+            break
+        start, end = m.span()
+        tok = m.group(0)
+        if start > last:
+            out.append(norm[last:start])
+
+        if is_python and tok == "#":
+            nl = norm.find("\n", end)
+            stop = n if nl == -1 else nl
+            out.append(" " * (stop - start))
+            pos = last = stop
+        elif not is_python and tok == "//":
+            nl = norm.find("\n", end)
+            stop = n if nl == -1 else nl
+            out.append(" " * (stop - start))
+            pos = last = stop
+        elif not is_python and tok == "/*":
+            close = norm.find("*/", start + 2)
+            stop = n if close == -1 else close + 2
+            out.append(_mask_span(norm[start:stop]))
+            pos = last = stop
+        elif is_python and any(ch in ("f", "F") for ch in tok[:-1]):
+            delim = tok[-3:] if tok.endswith(('"""', "'''")) else tok[-1]
+            body_re = _PY_FSTRING_INNER_RE[delim]
+            out.append(" " * len(tok))
+            cur = end
+            closed = False
+            while cur < n:
+                bm = body_re.search(norm, cur)
+                if bm is None:
+                    out.append(_mask_span(norm[cur:n]))
+                    cur = n
+                    break
+                b_start, b_end = bm.span()
+                if norm[b_start] == "{":
+                    out.append(_mask_span(norm[cur:b_start]))
+                    if b_start + 1 < n and norm[b_start + 1] == "{":
+                        out.append("  ")
+                        cur = b_start + 2
+                        continue
+                    interp_end, interp_closed = _scan_interp_end(norm, b_start, is_python=True)
+                    out.append(norm[b_start:interp_end])
+                    cur = interp_end
+                    if not interp_closed:
+                        break
+                else:
+                    if _is_escaped(norm, b_start):
+                        out.append(_mask_span(norm[cur : b_start + 1]))
+                        cur = b_start + 1
+                        continue
+                    out.append(_mask_span(norm[cur:b_end]))
+                    cur = b_end
+                    closed = True
+                    break
+            if not closed:
+                ended_unclosed = True
+            pos = last = cur
+        elif is_python and tok.endswith(('"""', "'''")):
+            delim = tok[-3:]
+            cur = end
+            closed = False
+            while cur < n:
+                close = norm.find(delim, cur)
+                if close == -1:
+                    cur = n
+                    break
+                if _is_escaped(norm, close):
+                    cur = close + 1
+                    continue
+                cur = close + 3
+                closed = True
+                break
+            if not closed:
+                ended_unclosed = True
+            out.append(_mask_span(norm[start:cur]))
+            pos = last = cur
+        elif not is_python and tok == "`":
+            out.append(" ")
+            cur = start + 1
+            closed = False
+            while cur < n:
+                bm = _JS_TEMPLATE_RE.search(norm, cur)
+                if bm is None:
+                    out.append(_mask_span(norm[cur:n]))
+                    cur = n
+                    break
+                b_start, b_end = bm.span()
+                if norm[b_start] == "`":
+                    if _is_escaped(norm, b_start):
+                        out.append(_mask_span(norm[cur : b_start + 1]))
+                        cur = b_start + 1
+                        continue
+                    out.append(_mask_span(norm[cur:b_end]))
+                    cur = b_end
+                    closed = True
+                    break
+                else:
+                    if _is_escaped(norm, b_start):
+                        out.append(_mask_span(norm[cur:b_end]))
+                        cur = b_end
+                        continue
+                    out.append(_mask_span(norm[cur:b_start]))
+                    interp_end, interp_closed = _scan_interp_end(norm, b_start + 1, is_python=False)
+                    out.append(norm[b_start:interp_end])
+                    cur = interp_end
+                    if not interp_closed:
+                        break
+            if not closed:
+                ended_unclosed = True
+            pos = last = cur
+        else:
+            quote = tok[-1]
+            cur = end
+            closed = False
+            while cur < n:
+                q_idx = norm.find(quote, cur)
+                if q_idx == -1:
+                    cur = n
+                    break
+                if _is_escaped(norm, q_idx):
+                    cur = q_idx + 1
+                    continue
+                cur = q_idx + 1
+                closed = True
+                break
+            if not closed:
+                ended_unclosed = True
+            out.append(_mask_span(norm[start:cur]))
+            pos = last = cur
+
+    if last < n:
+        out.append(norm[last:])
+    return "".join(out), ended_unclosed
 
 
 def mask_comments_and_strings(content: str, filename: str) -> str:
@@ -74,127 +422,7 @@ def mask_comments_and_strings(content: str, filename: str) -> str:
     """
     ext = Path(filename).suffix.lower() if filename else ""
     is_python = ext == ".py"
-    norm = normalize_lf(content)
-    n = len(norm)
-    chars = list(norm)
-
-    i = 0
-    while i < n:
-        ch = chars[i]
-
-        # Handle Python docstrings (triple quotes)
-        if is_python and (norm.startswith('"""', i) or norm.startswith("'''", i)):
-            q = norm[i:i+3]
-            chars[i] = chars[i+1] = chars[i+2] = ' '
-            i += 3
-            while i < n:
-                if norm.startswith(q, i):
-                    chars[i] = chars[i+1] = chars[i+2] = ' '
-                    i += 3
-                    break
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle JS Template Literals (`...`) with brace-stack ${expr} unmasking
-        if not is_python and ch == '`':
-            chars[i] = ' '
-            i += 1
-            while i < n:
-                if chars[i] == '`' and not _is_escaped(chars, i):
-                    chars[i] = ' '
-                    i += 1
-                    break
-                if chars[i] == '$' and i + 1 < n and chars[i+1] == '{':
-                    # Interpolation start - keep intact until matching }
-                    i += 2
-                    brace_count = 1
-                    while i < n and brace_count > 0:
-                        if chars[i] == '{':
-                            brace_count += 1
-                        elif chars[i] == '}':
-                            brace_count -= 1
-                        i += 1
-                    continue
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle Python f-strings (f"..." or f'...') with brace-stack {expr} unmasking
-        if is_python and (ch in ('f', 'F')) and i + 1 < n and chars[i+1] in ('"', "'"):
-            quote = chars[i+1]
-            chars[i] = chars[i+1] = ' '
-            i += 2
-            while i < n:
-                if chars[i] == quote and not _is_escaped(chars, i):
-                    chars[i] = ' '
-                    i += 1
-                    break
-                if chars[i] == '{' and (i == 0 or chars[i-1] != '{'):
-                    # Interpolation start - keep intact until matching }
-                    i += 1
-                    brace_count = 1
-                    while i < n and brace_count > 0:
-                        if chars[i] == '{':
-                            brace_count += 1
-                        elif chars[i] == '}':
-                            brace_count -= 1
-                        i += 1
-                    continue
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle standard single and double quoted strings
-        if ch in ('"', "'"):
-            quote = ch
-            chars[i] = ' '
-            i += 1
-            while i < n:
-                if chars[i] == quote and not _is_escaped(chars, i):
-                    chars[i] = ' '
-                    i += 1
-                    break
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle Python comments (#)
-        if is_python and ch == '#':
-            while i < n and chars[i] != '\n':
-                chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle JS/TS comments (// and /* */)
-        if not is_python and ch == '/':
-            if i + 1 < n and chars[i + 1] == '/':
-                while i < n and chars[i] != '\n':
-                    chars[i] = ' '
-                    i += 1
-                continue
-            elif i + 1 < n and chars[i + 1] == '*':
-                chars[i] = ' '
-                chars[i + 1] = ' '
-                i += 2
-                while i < n:
-                    if chars[i] == '*' and i + 1 < n and chars[i + 1] == '/':
-                        chars[i] = ' '
-                        chars[i + 1] = ' '
-                        i += 2
-                        break
-                    if chars[i] != '\n':
-                        chars[i] = ' '
-                    i += 1
-                continue
-
-        i += 1
-
-    return "".join(chars)
+    return _scan_comments_and_strings(normalize_lf(content), is_python)[0]
 
 def extract_declarations(code_slice: str, filename: str) -> set[str]:
     """

@@ -568,3 +568,234 @@ def test_python_detect_net_omitted_symbols_scope_aware():
 
 
 
+def _assert_mask_parity(code: str, filename: str) -> str:
+    norm = normalize_lf(code)
+    masked = mask_comments_and_strings(code, filename)
+    assert len(masked) == len(norm)
+    assert masked.count("\n") == norm.count("\n")
+    return masked
+
+
+def test_mask_comments_and_strings_py_edge_case_matrix():
+    from patchitright_mcp import symbol_checker
+
+    # Docstrings (double and single triple-quoted)
+    doc_code = '"""Top doc\nsecond line"""\nkeep_a = 1\n\'\'\'Bottom doc\'\'\'\nkeep_b = 2\n'
+    masked = _assert_mask_parity(doc_code, "mod.py")
+    assert "Top doc" not in masked
+    assert "Bottom doc" not in masked
+    assert "keep_a = 1" in masked
+    assert "keep_b = 2" in masked
+
+    # f-strings with {{brace}} and triple-brace f"{{{helper_val}}}"
+    f_brace = 'out = f"prefix {{brace}} and {{{helper_val}}} suffix"\n'
+    masked = _assert_mask_parity(f_brace, "mod.py")
+    assert "prefix" not in masked
+    assert "brace" not in masked
+    assert "{helper_val}" in masked
+
+    # Triple-quoted f-string interpolation
+    f_triple = 'msg = f"""hello {helper_val}"""\nresult = helper_val\n'
+    masked = _assert_mask_parity(f_triple, "mod.py")
+    assert "{helper_val}" in masked.splitlines()[0]
+    assert "hello" not in masked
+    assert "result = helper_val" in masked
+
+    # Triple-quoted f-string with an odd number of embedded double quotes
+    f_triple_odd = 'msg = f"""say "hi\n"""\nresult = helper_val\n'
+    masked = _assert_mask_parity(f_triple_odd, "mod.py")
+    assert "hi" not in masked
+    assert "result = helper_val" in masked
+
+    # Keyword-adjacent strings and Python string prefixes
+    kw_if = 'if"a":\n    helper_val = 1\n'
+    masked = _assert_mask_parity(kw_if, "mod.py")
+    assert masked.startswith("if")
+    assert '"a"' not in masked
+    assert "helper_val = 1" in masked
+
+    kw_or = 'x = a or"b"\n'
+    masked = _assert_mask_parity(kw_or, "mod.py")
+    assert "a or" in masked
+    assert '"b"' not in masked
+
+    prefixed_f = 'v1 = rf"v={alpha}"\nv2 = fr"v={beta}"\n'
+    masked = _assert_mask_parity(prefixed_f, "mod.py")
+    assert "{alpha}" in masked
+    assert "{beta}" in masked
+    assert "v=" not in masked
+
+    for standalone in ('    r"abc"', '    b"abc"', '    br"""abc"""'):
+        masked_ws = _assert_mask_parity(standalone, "mod.py")
+        assert masked_ws.strip() == ""
+
+    # Escaped quotes immediately before closing triple-quotes
+    esc_t1 = 's = """a\\"""" + helper_val\n'
+    masked = _assert_mask_parity(esc_t1, "mod.py")
+    assert " + helper_val" in masked
+    assert "a" not in masked.split("+")[0]
+
+    esc_t2 = 's = f"""a\\"{x}\\"""" + helper_val\n'
+    masked = _assert_mask_parity(esc_t2, "mod.py")
+    assert "{x}" in masked
+    assert " + helper_val" in masked
+
+    # Python f-string format specifiers followed by trailing string and comment
+    for expr in (
+        'f"{val:#x}"',
+        'f"{-42:=#10x}"',
+        'f"{val=:#x}"',
+        'f"{title:\'^20}"',
+        'f"{arr[1:2]:#x}"',
+        'f"{val:#{width}x}"',
+        'f"{ {\'k\': \'#\'} }"',
+    ):
+        src = f'out = {expr}\nsecret = "hidden_val"  # secret_comment\n'
+        masked = _assert_mask_parity(src, "mod.py")
+        assert "hidden_val" not in masked
+        assert "secret_comment" not in masked
+        assert "secret = " in masked
+
+    # Multi-line #-comment inside interpolation
+    ml_comment = 's = f"prefix {x # }\n + helper_val}"'
+    masked = _assert_mask_parity(ml_comment, "mod.py")
+    assert "helper_val" in masked
+    assert "prefix" not in masked
+
+    # Nested PEP 701 f-string with quoted format spec
+    pep701 = 'msg = f\'outer {f"inner {title:"^20}" + outer_val}\'\nsecret = "hidden_val"'
+    masked = _assert_mask_parity(pep701, "mod.py")
+    assert "outer_val" in masked
+    assert "hidden_val" not in masked
+
+    # Even/odd backslash escapes and malformed unclosed Python inputs
+    esc_py = 'p = "C:\\\\path\\\\"\nq = "a\\\\\\"b"\nr = \'a\\\'b\'\nkeep_sym = 1\n'
+    masked = _assert_mask_parity(esc_py, "mod.py")
+    assert "keep_sym = 1" in masked
+    assert "path" not in masked
+
+    for unclosed in ('"unclosed\\', '"""unclosed', 'f"unclosed {expr'):
+        masked_u = _assert_mask_parity(unclosed, "mod.py")
+        _, ended_unclosed = symbol_checker._scan_comments_and_strings(unclosed, True)
+        assert ended_unclosed is True
+        if unclosed != 'f"unclosed {expr':
+            assert masked_u.strip() == ""
+
+
+def test_mask_comments_and_strings_js_edge_case_matrix():
+    from patchitright_mcp import symbol_checker
+
+    tail = '\nconst secret = "hiddenVal"; // secret_comment\n'
+    cases = (
+        'const a = `basic ${firstIndex}`;',
+        'const b = `val ${obj["}"] + helperVal}`;',
+        'const c = `outer ${`it\'s } ready` + helperVal}`;',
+        'const d = `cmt ${\n// don\'t\nhelperVal /* don\'t } */\n}`;',
+        'const e = `esc \\${"unclosed} ${helperVal}`;',
+        'const f = `dbl \\\\${helperVal}`;',
+    )
+    for prefix in cases:
+        src = prefix + tail
+        masked = _assert_mask_parity(src, "app.ts")
+        assert "hiddenVal" not in masked
+        assert "secret_comment" not in masked
+        assert "const secret = " in masked
+        if "firstIndex" in prefix:
+            assert "${firstIndex}" in masked
+        else:
+            assert "helperVal" in masked
+        if "unclosed" in prefix:
+            assert "unclosed" not in masked
+
+    # Division, even/odd backslash escapes, template backtick escape, destructuring string default
+    misc_js = (
+        'const ratio = a / b;\n'
+        'const p = "C:\\\\path\\\\";\n'
+        'const q = "a\\\\\\"b";\n'
+        "const r = 'a\\'b';\n"
+        'const t = `hi \\` ${x}`;\n'
+        'const { alpha = "\\"}", beta } = obj;\n'
+        'const keepTail = 1;\n'
+    )
+    masked = _assert_mask_parity(misc_js, "app.ts")
+    assert "a / b" in masked
+    assert "${x}" in masked
+    assert "keepTail = 1;" in masked
+    assert "path" not in masked
+
+    # Unclosed block comment /*/ and malformed unclosed inputs
+    unclosed_block = "/*/"
+    masked_ub = _assert_mask_parity(unclosed_block, "app.ts")
+    assert masked_ub == "   "
+
+    for unclosed_js, expect_unclosed_str in (
+        ('"unclosed\\', True),
+        ("/* unclosed", False),
+        ("`unclosed ${expr", True),
+    ):
+        _assert_mask_parity(unclosed_js, "app.ts")
+        _, ended_unclosed = symbol_checker._scan_comments_and_strings(unclosed_js, False)
+        assert ended_unclosed is expect_unclosed_str
+
+
+def test_mask_comments_and_strings_linear_scan_proxies(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    class _SearchProxy:
+        def __init__(self, real_pattern):
+            self._real = real_pattern
+            self.positions: list[int] = []
+
+        def search(self, text: str, pos: int = 0):
+            self.positions.append(pos)
+            return self._real.search(text, pos)
+
+    # 1. 2,000 static JS/TS template literals with zero ${}
+    js_proxy = _SearchProxy(symbol_checker._JS_TEMPLATE_RE)
+    monkeypatch.setattr(symbol_checker, "_JS_TEMPLATE_RE", js_proxy)
+    static_js = "".join(f"const s_{i} = `static_{i}`;\n" for i in range(2000))
+    masked_static_js = _assert_mask_parity(static_js, "large.ts")
+    assert len(js_proxy.positions) == 2000
+    assert all(a < b for a, b in zip(js_proxy.positions, js_proxy.positions[1:]))
+    assert "static_0" not in masked_static_js
+    assert "static_1999" not in masked_static_js
+
+    # 2. 1 JS/TS template literal with 1,000 ${item_i} interpolations + inner string "}" + escaped \${
+    js_interp_proxy = _SearchProxy(symbol_checker._JS_TEMPLATE_RE)
+    monkeypatch.setattr(symbol_checker, "_JS_TEMPLATE_RE", js_interp_proxy)
+    parts = ['${obj["}"] + item_0}', '\\${notInterp}'] + [f"seg_{i} ${{item_{i}}}" for i in range(1, 1000)]
+    interp_js = "const out = `" + " ".join(parts) + "`;\n"
+    masked_interp_js = _assert_mask_parity(interp_js, "interp.ts")
+    assert len(js_interp_proxy.positions) >= 1001
+    assert all(a < b for a, b in zip(js_interp_proxy.positions, js_interp_proxy.positions[1:]))
+    assert all(f"item_{i}" in masked_interp_js for i in range(1000))
+    assert "notInterp" not in masked_interp_js
+    assert "seg_1" not in masked_interp_js
+
+    # 3. Static Python f-strings across all four delimiters
+    for quote, count in (('"', 1000), ("'", 1000), ('"""', 500), ("'''", 500)):
+        py_proxy = _SearchProxy(symbol_checker._PY_FSTRING_INNER_RE[quote])
+        monkeypatch.setitem(symbol_checker._PY_FSTRING_INNER_RE, quote, py_proxy)
+        src = "".join(f"s_{i} = f{quote}static_{i}{quote}\n" for i in range(count))
+        masked = _assert_mask_parity(src, "static.py")
+        assert len(py_proxy.positions) == count
+        assert all(a < b for a, b in zip(py_proxy.positions, py_proxy.positions[1:]))
+        assert "static_0" not in masked
+        assert f"static_{count - 1}" not in masked
+
+    # 4. 1 Python f-string with 1,000 {item_i} interpolations + {{escaped_tok}} + escaped triple-quote
+    for quote in ('"', '"""'):
+        py_interp_proxy = _SearchProxy(symbol_checker._PY_FSTRING_INNER_RE[quote])
+        monkeypatch.setitem(symbol_checker._PY_FSTRING_INNER_RE, quote, py_interp_proxy)
+        body = "{{escaped_tok}} " + " ".join(f"seg_{i} {{item_{i}}}" for i in range(1000))
+        if quote == '"""':
+            src = f'msg = f"""{body} hello \\"""" + tail_sym\n'
+        else:
+            src = f'msg = f"{body}" + tail_sym\n'
+        masked = _assert_mask_parity(src, "interp.py")
+        assert len(py_interp_proxy.positions) >= 1001
+        assert all(a < b for a, b in zip(py_interp_proxy.positions, py_interp_proxy.positions[1:]))
+        assert "item_0" in masked
+        assert "item_999" in masked
+        assert "escaped_tok" not in masked
+        assert "tail_sym" in masked
