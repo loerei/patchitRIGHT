@@ -8,7 +8,9 @@ import pytest
 
 from patchitright_mcp.body_parser import (
     BodyRange,
+    ParsedTreeContext,
     detect_indent,
+    detect_language,
     get_body_range,
     normalize_indent,
     pad_block_newlines,
@@ -575,5 +577,326 @@ class TestCssHtmlBodyParsing:
             assert r.start_line == 1
             assert r.end_line == 8
             assert r.is_expression is False
+
+
+# ---------------------------------------------------------------------------
+# ParsedTreeContext reuse & subtree pruning regression tests
+# ---------------------------------------------------------------------------
+
+
+def _count_ast_nodes(root_node) -> int:
+    """Iteratively count all AST nodes under root_node."""
+    total = 0
+    stack = [root_node]
+    while stack:
+        node = stack.pop()
+        total += 1
+        stack.extend(node.children)
+    return total
+
+
+class _CountingNodeProxy:
+    """Proxy wrapping a tree-sitter Node to count `.children` traversals deterministically."""
+
+    def __init__(self, node, counter: dict[str, int]):
+        self._node = node
+        self._counter = counter
+
+    @property
+    def children(self):
+        self._counter["children_calls"] += 1
+        raw_children = self._node.children
+        self._counter["visited_nodes"] += len(raw_children)
+        return [_CountingNodeProxy(c, self._counter) for c in raw_children]
+
+    def child_by_field_name(self, name: str):
+        child = self._node.child_by_field_name(name)
+        return _CountingNodeProxy(child, self._counter) if child is not None else None
+
+    def __getattr__(self, item: str):
+        return getattr(self._node, item)
+
+
+class _CountingTreeProxy:
+    """Proxy wrapping a tree-sitter Tree to expose a counting root_node."""
+
+    def __init__(self, tree):
+        self.counter = {"children_calls": 0, "visited_nodes": 1}
+        self.root_node = _CountingNodeProxy(tree.root_node, self.counter)
+
+
+def _make_parsed_context(source: str, file_path: str) -> ParsedTreeContext:
+    """Build a ParsedTreeContext from LF-normalized source for test parity checks."""
+    from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
+
+    norm_source = source.replace("\r\n", "\n").replace("\r", "")
+    language = detect_language(file_path, norm_source)
+    assert language is not None
+    source_bytes = norm_source.encode("utf-8")
+    tree = get_parser(language).parse(source_bytes)
+    return ParsedTreeContext(
+        tree=tree,
+        source_bytes=source_bytes,
+        norm_source=norm_source,
+        language=language,
+    )
+
+
+class TestParsedTreeContextAndPruning:
+    """Tests for ParsedTreeContext reuse, language guards, and subtree pruning."""
+
+    def test_parsed_tree_context_is_frozen_with_slots(self):
+        ctx = ParsedTreeContext(tree=None, source_bytes=b"", norm_source="", language="typescript")
+        assert not hasattr(ctx, "__dict__")
+        with pytest.raises(AttributeError):
+            ctx.language = "python"  # type: ignore[misc]
+
+    def test_parsed_context_reuses_byte_count_without_reencoding(self):
+        src = "export function add(a: number, b: number): number {\n  return a + b;\n}\n"
+        ctx = _make_parsed_context(src, "math.ts")
+        with patch(
+            "patchitright_mcp.body_parser._check_large_file",
+            side_effect=AssertionError("_check_large_file should not run when parsed_context matches language"),
+        ):
+            r = get_body_range(src, "math.ts", 1, 3, parsed_context=ctx)
+        assert (r.start_line, r.end_line) == (1, 3)
+
+    @pytest.mark.parametrize(
+        ("file_path", "lf_source", "start_line", "end_line"),
+        [
+            (
+                "sample.ts",
+                "// café 日本語 comment\nexport function calcΩ(val: number): number {\n  const msg = 'héllo 🚀';\n  return val + msg.length;\n}\n",
+                2,
+                5,
+            ),
+            (
+                "component.tsx",
+                "// こんにちは TSX\nexport const Badgeλ = ({ label }: { label: string }) => {\n  return <span title=\"café\">{label}</span>;\n};\n",
+                2,
+                4,
+            ),
+            (
+                "service.go",
+                "package srv\n\n// Привет comment\nfunc ComputeΩ(n int) int {\n\tmsg := \"café\"\n\treturn n + len(msg)\n}\n",
+                4,
+                7,
+            ),
+            (
+                "lib.rs",
+                "// 日本語 doc\npub fn compute_val(n: usize) -> usize {\n    let s = \"café 🚀\";\n    n + s.len()\n}\n",
+                2,
+                5,
+            ),
+        ],
+    )
+    def test_parsed_context_body_range_parity_lf_and_crlf(
+        self,
+        monkeypatch,
+        file_path: str,
+        lf_source: str,
+        start_line: int,
+        end_line: int,
+    ):
+        import tree_sitter
+
+        crlf_source = lf_source.replace("\n", "\r\n")
+        expected = get_body_range(lf_source, file_path, start_line, end_line)
+        ctx = _make_parsed_context(crlf_source, file_path)
+
+        parse_calls = 0
+        orig_parse = tree_sitter.Parser.parse
+
+        def spy_parse(self, *args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(self, *args, **kwargs)
+
+        monkeypatch.setattr(tree_sitter.Parser, "parse", spy_parse)
+
+        # Reusing matching ParsedTreeContext must match LF baseline for both LF and CRLF inputs
+        # and avoid re-parsing with tree-sitter.
+        reused_lf = get_body_range(lf_source, file_path, start_line, end_line, parsed_context=ctx)
+        reused_crlf = get_body_range(crlf_source, file_path, start_line, end_line, parsed_context=ctx)
+
+        assert reused_lf == expected
+        assert reused_crlf == expected
+        assert parse_calls == 0
+
+    def test_mismatched_language_parsed_context_reparses_cleanly(self, monkeypatch):
+        import tree_sitter
+
+        src = "export function greet(name: string): string {\n  return `hi ${name}`;\n}\n"
+        expected = get_body_range(src, "greet.ts", 1, 3)
+
+        stale_ctx = ParsedTreeContext(
+            tree=None,
+            source_bytes=b"def wrong(): pass\n",
+            norm_source="def wrong(): pass\n",
+            language="python",
+        )
+
+        parse_calls = 0
+        orig_parse = tree_sitter.Parser.parse
+
+        def spy_parse(self, *args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(self, *args, **kwargs)
+
+        monkeypatch.setattr(tree_sitter.Parser, "parse", spy_parse)
+
+        actual = get_body_range(src, "greet.ts", 1, 3, parsed_context=stale_ctx)
+        assert actual == expected
+        assert parse_calls == 1
+
+    def test_pruning_end_of_file_concrete_function_in_large_ts(self):
+        from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
+
+        filler_funcs: list[str] = []
+        for idx in range(30):
+            stmts = "\n".join(
+                f"  const v_{idx}_{j} = (a: number) => a + {j};"
+                for j in range(68)
+            )
+            filler_funcs.append(f"function filler_{idx}(x: number): number {{\n{stmts}\n  return x;\n}}")
+
+        prefix = "\n".join(filler_funcs) + "\n"
+        target_start = prefix.count("\n") + 1
+        target_fn = (
+            "function targetTail(x: number): number {\n"
+            "  const doubled = x * 2;\n"
+            "  return doubled + 1;\n"
+            "}\n"
+        )
+        src = prefix + target_fn
+        target_end = target_start + 3
+        assert src.count("\n") >= 2_000
+
+        source_bytes = src.encode("utf-8")
+        real_tree = get_parser("typescript").parse(source_bytes)
+        total_ast_nodes = _count_ast_nodes(real_tree.root_node)
+        assert total_ast_nodes > 5_000
+
+        proxy_tree = _CountingTreeProxy(real_tree)
+        ctx = ParsedTreeContext(
+            tree=proxy_tree,
+            source_bytes=source_bytes,
+            norm_source=src,
+            language="typescript",
+        )
+
+        body = get_body_range(src, "large.ts", target_start, target_end, parsed_context=ctx)
+        assert body.start_line == target_start
+        assert body.end_line == target_end
+        assert body.is_expression is False
+        assert proxy_tree.counter["children_calls"] < 10
+        assert proxy_tree.counter["visited_nodes"] < 100
+
+    def test_pruning_large_outer_ts_function_skips_descendants(self):
+        from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
+
+        inner_lines = [
+            f"  const helper_{i} = (n: number) => {{ return n + {i}; }};"
+            for i in range(2_010)
+        ]
+        src = (
+            "function giantOuter(seed: number): number {\n"
+            + "\n".join(inner_lines)
+            + "\n  return seed;\n"
+            "}\n"
+        )
+        total_lines = src.count("\n")
+        assert total_lines >= 2_000
+
+        source_bytes = src.encode("utf-8")
+        real_tree = get_parser("typescript").parse(source_bytes)
+        total_ast_nodes = _count_ast_nodes(real_tree.root_node)
+        assert total_ast_nodes > 5_000
+
+        proxy_tree = _CountingTreeProxy(real_tree)
+        ctx = ParsedTreeContext(
+            tree=proxy_tree,
+            source_bytes=source_bytes,
+            norm_source=src,
+            language="typescript",
+        )
+
+        body = get_body_range(src, "giant.ts", 1, total_lines, parsed_context=ctx)
+        assert body.start_line == 1
+        assert body.end_line == total_lines
+        assert body.is_expression is False
+        assert proxy_tree.counter["visited_nodes"] < 50
+
+    def test_pruning_large_outer_python_class_skips_descendants(self):
+        from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
+
+        methods = [
+            f"    def method_{i}(self, x):\n        return x + {i}\n"
+            for i in range(1_010)
+        ]
+        src = "class GiantClass:\n" + "".join(methods)
+        total_lines = src.count("\n")
+        assert total_lines >= 2_000
+
+        source_bytes = src.encode("utf-8")
+        real_tree = get_parser("python").parse(source_bytes)
+        total_ast_nodes = _count_ast_nodes(real_tree.root_node)
+        assert total_ast_nodes > 5_000
+
+        proxy_tree = _CountingTreeProxy(real_tree)
+        ctx = ParsedTreeContext(
+            tree=proxy_tree,
+            source_bytes=source_bytes,
+            norm_source=src,
+            language="python",
+        )
+
+        body = get_body_range(src, "giant.py", 1, total_lines, parsed_context=ctx)
+        assert body.start_line == 2
+        assert body.end_line == total_lines
+        assert body.delimiter_type == "indent"
+        assert proxy_tree.counter["visited_nodes"] < 50
+
+    def test_pruning_end_of_file_bodiless_signature_in_large_ts(self):
+        from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
+
+        filler_funcs: list[str] = []
+        for idx in range(20):
+            stmts = "\n".join(
+                f"  const v_{idx}_{j} = (a: number) => a + {j};"
+                for j in range(102)
+            )
+            filler_funcs.append(f"function filler_{idx}(x: number): number {{\n{stmts}\n  return x;\n}}")
+
+        prefix = "\n".join(filler_funcs) + "\n"
+        sig_line = prefix.count("\n") + 2  # method_signature inside interface placed after fillers
+        src = (
+            prefix
+            + "interface TailContract {\n"
+            + "  computeTail(x: number): number;\n"
+            + "}\n"
+        )
+        assert src.count("\n") >= 2_000
+
+        source_bytes = src.encode("utf-8")
+        real_tree = get_parser("typescript").parse(source_bytes)
+        total_ast_nodes = _count_ast_nodes(real_tree.root_node)
+        assert total_ast_nodes > 5_000
+
+        proxy_tree = _CountingTreeProxy(real_tree)
+        ctx = ParsedTreeContext(
+            tree=proxy_tree,
+            source_bytes=source_bytes,
+            norm_source=src,
+            language="typescript",
+        )
+
+        with pytest.raises(ValueError, match="without a body"):
+            get_body_range(src, "large_iface.ts", sig_line, sig_line, parsed_context=ctx)
+
+        assert proxy_tree.counter["children_calls"] < 50
+        assert proxy_tree.counter["visited_nodes"] < 100
+
 
 
