@@ -1,8 +1,16 @@
 """Unit tests for clean-room on-demand AST symbol resolution."""
 
+from pathlib import Path
+
 import pytest
 
-from patchitright_mcp.symbol_resolver import resolve_symbol
+from patchitright_mcp.body_parser import ParsedTreeContext, get_body_range
+from patchitright_mcp.line_matcher import _resolve_ast_boundaries
+from patchitright_mcp.symbol_resolver import (
+    extract_symbols,
+    resolve_symbol,
+    resolve_symbol_with_tree,
+)
 
 
 class TestPythonSymbolResolution:
@@ -402,3 +410,188 @@ def test_fallback_ignores_braces_in_strings_and_comments(monkeypatch):
     go_src = "func (s *Srv) Handle() {\n    return\n}\n"
     hdl = resolve_symbol("srv.go", go_src, "Handle")
     assert (hdl.start_line, hdl.end_line) == (1, 3)
+
+
+class TestParsedTreeReuseAndSizeLimits:
+    """Tests for resolve_symbol_with_tree, single-parse reuse, and aligned size limits."""
+
+    def test_resolve_symbol_with_tree_returns_context_only_for_treesitter(self, monkeypatch):
+        from patchitright_mcp import symbol_resolver
+
+        ts_src = "export function compute(x: number): number {\n  return x * 2;\n}\n"
+        ts_match, ts_ctx = resolve_symbol_with_tree("mod.ts", ts_src, "compute")
+        assert (ts_match.start_line, ts_match.end_line) == (1, 3)
+        assert isinstance(ts_ctx, ParsedTreeContext)
+        assert ts_ctx.language == "typescript"
+        assert ts_ctx.norm_source == ts_src
+        assert ts_ctx.source_bytes == ts_src.encode("utf-8")
+
+        py_src = "def compute(x):\n    return x * 2\n"
+        py_match, py_ctx = resolve_symbol_with_tree("mod.py", py_src, "compute")
+        assert (py_match.start_line, py_match.end_line) == (1, 2)
+        assert py_ctx is None
+
+        # Regex fallback returns None for parsed_ctx.
+        monkeypatch.setattr(symbol_resolver, "_get_ts_parser", lambda _lang: None)
+        fb_match, fb_ctx = resolve_symbol_with_tree("mod.ts", ts_src, "compute")
+        assert fb_match.kind == "fallback"
+        assert fb_ctx is None
+
+    @pytest.mark.parametrize("eol", ["\n", "\r\n"], ids=["lf", "crlf"])
+    def test_resolve_ast_boundaries_body_parses_ts_once(self, monkeypatch, eol: str):
+        import tree_sitter
+
+        src = eol.join([
+            "// café 日本語 header",
+            "export function greet(name: string): string {",
+            "  const greeting = `héllo ${name} 🚀`;",
+            "  return greeting;",
+            "}",
+            "",
+        ])
+
+        parse_calls = 0
+        orig_parse = tree_sitter.Parser.parse
+
+        def spy_parse(self, *args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(self, *args, **kwargs)
+
+        monkeypatch.setattr(tree_sitter.Parser, "parse", spy_parse)
+
+        start_l, end_l, err, body_range = _resolve_ast_boundaries(
+            Path("."),
+            Path("greet.ts"),
+            "greet",
+            symbol_scope="body",
+            file_content=src,
+        )
+
+        assert err is None
+        assert body_range is not None
+        assert (start_l, end_l) == (2, 5)
+        assert (body_range.start_line, body_range.end_line) == (2, 5)
+        assert parse_calls == 1
+
+    @pytest.mark.parametrize(
+        ("file_path", "symbol_name", "lf_source"),
+        [
+            (
+                "calc.ts",
+                "calcΩ",
+                "// café 日本語\nexport function calcΩ(x: number): number {\n  const s = 'héllo';\n  return x + s.length;\n}\n",
+            ),
+            (
+                "ui.tsx",
+                "Badgeλ",
+                "// 日本語 TSX\nexport const Badgeλ = ({ text }: { text: string }) => {\n  return <span title=\"café\">{text}</span>;\n};\n",
+            ),
+            (
+                "srv.go",
+                "Server.ComputeΩ",
+                "package srv\n\ntype Server struct{}\n\n// Привет\nfunc (s *Server) ComputeΩ(x int) int {\n\treturn x + len(\"café\")\n}\n",
+            ),
+            (
+                "lib.rs",
+                "calc_utf8",
+                "// 日本語\npub fn calc_utf8(x: usize) -> usize {\n    let s = \"café 🚀\";\n    x + s.len()\n}\n",
+            ),
+        ],
+    )
+    def test_resolve_ast_boundaries_body_parity_across_languages_and_crlf(
+        self,
+        monkeypatch,
+        file_path: str,
+        symbol_name: str,
+        lf_source: str,
+    ):
+        import tree_sitter
+
+        sym = resolve_symbol(file_path, lf_source, symbol_name)
+        expected = get_body_range(lf_source, file_path, sym.start_line, sym.end_line)
+
+        parse_calls = 0
+        orig_parse = tree_sitter.Parser.parse
+
+        def spy_parse(self, *args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(self, *args, **kwargs)
+
+        monkeypatch.setattr(tree_sitter.Parser, "parse", spy_parse)
+
+        for variant in (lf_source, lf_source.replace("\n", "\r\n")):
+            parse_calls = 0
+
+            s_line, e_line, err, body_range = _resolve_ast_boundaries(
+                Path("."),
+                Path(file_path),
+                symbol_name,
+                symbol_scope="body",
+                file_content=variant,
+            )
+            assert err is None
+            assert body_range == expected
+            assert (s_line, e_line) == (expected.start_line, expected.end_line)
+            assert parse_calls == 1
+
+    def test_over_50k_lines_ts_skips_treesitter_while_py_retains_stdlib_ast(self, monkeypatch):
+        import tree_sitter
+
+        parse_calls = 0
+        orig_parse = tree_sitter.Parser.parse
+
+        def spy_parse(self, *args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(self, *args, **kwargs)
+
+        monkeypatch.setattr(tree_sitter.Parser, "parse", spy_parse)
+
+        # >50,000 lines, well under 5 MB.
+        ts_prefix = "\n" * 50_005
+        ts_src = ts_prefix + "function hugeTail(x: number): number {\n  return x;\n}\n"
+        assert ts_src.count("\n") > 50_000
+        assert len(ts_src.encode("utf-8")) < 5 * 1024 * 1024
+
+        ts_match, ts_ctx = resolve_symbol_with_tree("huge.ts", ts_src, "hugeTail")
+        assert parse_calls == 0
+        assert ts_ctx is None
+        assert ts_match.kind == "fallback"
+        assert (ts_match.start_line, ts_match.end_line) == (50_006, 50_008)
+
+        # >50,000 lines (<5 MB) Python file still resolves nested class method via stdlib ast.
+        py_prefix = "\n" * 50_005
+        py_src = (
+            py_prefix
+            + "class MyClass:\n"
+            + "    def target_method(self, x):\n"
+            + "        return x + 1\n"
+        )
+        assert py_src.count("\n") > 50_000
+        assert len(py_src.encode("utf-8")) < 5 * 1024 * 1024
+
+        py_match, py_ctx = resolve_symbol_with_tree("huge.py", py_src, "MyClass.target_method")
+        assert py_match.qualified_name == "MyClass.target_method"
+        assert py_match.kind == "function"
+        assert py_match.kind != "fallback"
+        assert py_ctx is None
+        assert (py_match.start_line, py_match.end_line) == (50_007, 50_008)
+        assert parse_calls == 0
+
+    def test_python_ast_byte_limit_tracks_body_parser_constant(self, monkeypatch):
+        from patchitright_mcp import body_parser
+
+        py_src = (
+            "class Alpha:\n"
+            "    def run(self):\n"
+            "        return 1\n"
+        )
+        monkeypatch.setattr(body_parser, "MAX_BYTES_FOR_TREESITTER", 10)
+        syms = extract_symbols("small.py", py_src)
+        # When MAX_BYTES_FOR_TREESITTER is patched below file size, stdlib ast is skipped
+        # and regex fallback runs instead.
+        assert syms
+        assert all(s.kind == "fallback" for s in syms)
+

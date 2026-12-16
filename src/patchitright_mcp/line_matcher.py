@@ -2,7 +2,7 @@
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
-from .symbol_resolver import resolve_symbol
+from .symbol_resolver import resolve_symbol_with_tree
 
 if TYPE_CHECKING:
     from .body_parser import BodyRange
@@ -30,7 +30,10 @@ def _resolve_ast_boundaries(
                 return None, None, {"error": f"Error: Target file '{target_path}' does not exist for symbol resolution."}, None
             text = target_path.read_text(encoding="utf-8", errors="replace")
 
-        sym = resolve_symbol(target_path, text, symbol_name, hint_start=start_line, hint_end=end_line)
+        norm_text = text.replace("\r\n", "\n").replace("\r", "")
+        sym, parsed_ctx = resolve_symbol_with_tree(
+            target_path, norm_text, symbol_name, hint_start=start_line, hint_end=end_line
+        )
         if symbol_scope == "full" and sym.is_partial_declaration:
             return (
                 None,
@@ -48,7 +51,13 @@ def _resolve_ast_boundaries(
         if symbol_scope == "body":
             from .body_parser import get_body_range
 
-            body_range = get_body_range(text, str(target_path), sym_start, sym_end)
+            body_range = get_body_range(
+                norm_text,
+                str(target_path),
+                sym_start,
+                sym_end,
+                parsed_context=parsed_ctx,
+            )
             if body_range is None:
                 return None, None, {"error": f"Error: Could not resolve body boundaries for symbol '{symbol_name}'."}, None
             return body_range.start_line, body_range.end_line, None, body_range
