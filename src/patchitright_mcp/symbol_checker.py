@@ -76,6 +76,22 @@ _PY_FSTRING_INNER_RE: dict[str, re.Pattern[str]] = {
     '"""': _PY_FSTRING_TDQ_RE,
     "'''": _PY_FSTRING_TSQ_RE,
 }
+_JS_IDENT_RE = re.compile(r"\b([a-zA-Z_$][\w$]*)\b")
+_JS_DECL_RE = re.compile(
+    r"\b(?:const|let|var|function|class|interface|type)\s+([a-zA-Z_$][\w$]*)"
+)
+_JS_FUNC_PAREN_RE = re.compile(r"\b(?:function|constructor)\b[^(]*\(")
+_JS_PAREN_RE = re.compile(r"[()]")
+_JS_ARROW_PARAMS_RE = re.compile(r"\(\s*([a-zA-Z_$][\w$,\s:]*)\)\s*=>")
+_JS_BRACE_RE = re.compile(r"[{}]")
+_JS_EQ_AFTER_BRACE_RE = re.compile(r"\s*=(?![=>])")
+_JS_IMPORT_RE = re.compile(
+    r"\bimport\s+(?:\{([^{}]+)\}|([a-zA-Z_$][a-zA-Z0-9_$]*))\s+from"
+)
+_JS_PARAM_SKIP = frozenset(
+    {"number", "string", "boolean", "any", "void", "object", "const", "let", "var"}
+)
+_JS_UNCLOSED_PARAM_CAP = 512
 
 
 def _mask_span(seg: str) -> str:
@@ -424,7 +440,12 @@ def mask_comments_and_strings(content: str, filename: str) -> str:
     is_python = ext == ".py"
     return _scan_comments_and_strings(normalize_lf(content), is_python)[0]
 
-def extract_declarations(code_slice: str, filename: str) -> set[str]:
+def extract_declarations(
+    code_slice: str,
+    filename: str,
+    *,
+    _masked_content: str | None = None,
+) -> set[str]:
     """
     Extracts declared identifiers from code_slice based on language semantics.
     """
@@ -473,7 +494,7 @@ def extract_declarations(code_slice: str, filename: str) -> set[str]:
                 elif isinstance(node, ast.ExceptHandler) and node.name:
                     if node.name not in _PYTHON_NON_DECLS:
                         decls.add(node.name)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             # Fallback for partial/incomplete Python code snippets (masked first to avoid prose/string FPs)
             masked = mask_comments_and_strings(dedented, filename)
             for m in re.finditer(r'\bdef\s+([a-zA-Z_]\w*)', masked):
@@ -507,73 +528,105 @@ def extract_declarations(code_slice: str, filename: str) -> set[str]:
                         decls.add(bound)
         decls -= _PYTHON_NON_DECLS
     else:
-        # JS/TS declarations: const/let/var/function/class/interface/type
-        for m in re.finditer(r'\b(?:const|let|var|function|class|interface|type)\s+([a-zA-Z_$][\w$]*)', norm):
+        masked = _masked_content if _masked_content is not None else mask_comments_and_strings(norm, filename)
+
+        # 1. const/let/var/function/class/interface/type
+        for m in _JS_DECL_RE.finditer(masked):
             decls.add(m.group(1))
 
-        # Function & arrow parameters with balanced bracket handling
-        for m in re.finditer(r'\b(?:function|constructor)\b[^(]*\(', norm):
-            params_str = _extract_balanced_group(norm, m.end() - 1, '(', ')')
-            if params_str:
-                for p in re.finditer(r'\b([a-zA-Z_$][\w$]*)\b', params_str):
-                    pname = p.group(1)
-                    if pname not in ("number", "string", "boolean", "any", "void", "object", "const", "let", "var"):
-                        decls.add(pname)
+        # 2. Function & constructor parameters: strictly O(N) via paren stack + disjoint span merge
+        last_paren = masked.rfind("(")
+        if last_paren != -1:
+            func_open_positions = {
+                m.end() - 1
+                for m in _JS_FUNC_PAREN_RE.finditer(masked, 0, last_paren + 1)
+            }
+            if func_open_positions:
+                p_stack: list[int] = []
+                param_spans: list[tuple[int, int]] = []
+                for pm in _JS_PAREN_RE.finditer(masked):
+                    if pm.group(0) == "(":
+                        p_stack.append(pm.start())
+                    elif p_stack:
+                        open_idx = p_stack.pop()
+                        if open_idx in func_open_positions:
+                            close_idx = pm.start()
+                            while param_spans and param_spans[-1][0] > open_idx:
+                                param_spans.pop()
+                            param_spans.append((open_idx + 1, close_idx))
+                unclosed = func_open_positions.intersection(p_stack)
+                if unclosed:
+                    n_masked = len(masked)
+                    for open_idx in unclosed:
+                        cap_end = min(n_masked, open_idx + _JS_UNCLOSED_PARAM_CAP)
+                        if cap_end < n_masked and (masked[cap_end].isalnum() or masked[cap_end] in ("_", "$")):
+                            while cap_end > open_idx + 1 and (
+                                masked[cap_end - 1].isalnum() or masked[cap_end - 1] in ("_", "$")
+                            ):
+                                cap_end -= 1
+                        param_spans.append((open_idx + 1, cap_end))
+                if param_spans:
+                    param_spans.sort()
+                    merged_spans: list[tuple[int, int]] = []
+                    for start, end in param_spans:
+                        if merged_spans and start <= merged_spans[-1][1]:
+                            if end > merged_spans[-1][1]:
+                                merged_spans[-1] = (merged_spans[-1][0], end)
+                        else:
+                            merged_spans.append((start, end))
+                    for start, end in merged_spans:
+                        for p in _JS_IDENT_RE.finditer(masked, start, end):
+                            pname = p.group(1)
+                            if pname not in _JS_PARAM_SKIP:
+                                decls.add(pname)
 
-        for m in re.finditer(r'\(\s*[a-zA-Z_$][\w$,\s:]*\)\s*=>', norm):
-            params_str = _extract_balanced_group(norm, m.start(), '(', ')')
-            if params_str:
-                for p in re.finditer(r'\b([a-zA-Z_$][\w$]*)\b', params_str):
-                    pname = p.group(1)
-                    if pname not in ("number", "string", "boolean", "any", "void", "object", "const", "let", "var"):
-                        decls.add(pname)
+        # 3. Arrow function parameters (zero _extract_balanced_group, zero slicing)
+        for m in _JS_ARROW_PARAMS_RE.finditer(masked):
+            for p in _JS_IDENT_RE.finditer(masked, m.start(1), m.end(1)):
+                pname = p.group(1)
+                if pname not in _JS_PARAM_SKIP:
+                    decls.add(pname)
 
-        # Destructuring with balanced bracket handling
-        for m in re.finditer(r'\{\s*', norm):
-            if re.search(r'\}\s*=', norm[m.start():]):
-                block = _extract_balanced_group(norm, m.start(), '{', '}')
-                for p in re.finditer(r'\b([a-zA-Z_$][\w$]*)\b', block):
-                    decls.add(p.group(1))
+        # 4. Destructuring: strictly O(N) brace stack + zero-slice anchored post-'}' matcher
+        open_stack: list[int] = []
+        accepted_spans: list[tuple[int, int]] = []
+        for m in _JS_BRACE_RE.finditer(masked):
+            if m.group(0) == "{":
+                open_stack.append(m.start())
+            elif open_stack:
+                open_idx = open_stack.pop()
+                close_idx = m.start()
+                if _JS_EQ_AFTER_BRACE_RE.match(masked, close_idx + 1) is not None:
+                    while accepted_spans and accepted_spans[-1][0] > open_idx:
+                        accepted_spans.pop()
+                    accepted_spans.append((open_idx + 1, close_idx))
+        for start, end in accepted_spans:
+            for im in _JS_IDENT_RE.finditer(masked, start, end):
+                decls.add(im.group(1))
 
-        # Imports: import { x as alias } or import alias from 'mod'
-        for m in re.finditer(r'\bimport\s+(?:\{([^}]+)\}|([a-zA-Z_$][a-zA-Z0-9_$]*))\s+from', norm):
+        # 5. Imports ([^{}]+ prevents polynomial backtracking on unclosed '{';
+        #    also handle leading `"as "` produced when ES2022 string-literal export names
+        #    like `import { "my-export" as myAlias } from "mod";` are masked to spaces)
+        for m in _JS_IMPORT_RE.finditer(masked):
             named, default_imp = m.groups()
             if default_imp:
                 decls.add(default_imp)
             if named:
-                for item in named.split(','):
+                for item in named.split(","):
                     item = item.strip()
-                    if ' as ' in item:
-                        alias = item.split(' as ')[1].strip()
+                    if " as " in item:
+                        alias = item.split(" as ", 1)[1].strip()
                         if alias:
                             decls.add(alias)
-                    else:
-                        var_name = item.strip()
-                        if var_name:
-                            decls.add(var_name)
+                    elif item.startswith("as "):
+                        alias = item[3:].strip()
+                        if alias:
+                            decls.add(alias)
+                    elif item:
+                        decls.add(item)
 
     # Filter out transient short symbols
     return {d for d in decls if not is_transient_symbol(d)}
-
-
-def _extract_balanced_group(text: str, start_pos: int, open_ch: str = '(', close_ch: str = ')') -> str:
-    """Extract content of balanced brackets (handles nested parens/braces)."""
-    depth = 0
-    content = []
-    for i in range(start_pos, len(text)):
-        ch = text[i]
-        if ch == open_ch:
-            if depth > 0:
-                content.append(ch)
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return "".join(content)
-            content.append(ch)
-        elif depth > 0:
-            content.append(ch)
-    return "".join(content)
 
 def extract_net_diff_declarations(patch_content: str, filename: str) -> set[str]:
     """Extracts net deleted symbol declarations across unified diff hunks."""

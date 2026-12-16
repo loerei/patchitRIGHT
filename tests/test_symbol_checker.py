@@ -799,3 +799,180 @@ def test_mask_comments_and_strings_linear_scan_proxies(monkeypatch):
         assert "item_999" in masked
         assert "escaped_tok" not in masked
         assert "tail_sym" in masked
+
+
+def test_extract_declarations_js_destructuring_edge_cases_and_scaling():
+    from patchitright_mcp import symbol_checker
+
+    assert not hasattr(symbol_checker, "_extract_balanced_group")
+
+    code = (
+        "const { alpha, nested: { gamma } } = obj;\n"
+        "function outerFn(inputObj) {\n"
+        "    const { innerAlpha, innerBeta = 42 } = inputObj;\n"
+        "    return innerAlpha + innerBeta;\n"
+        "}\n"
+        "}\n"  # unmatched closing brace in partial slice
+        'const { defaultBraceA = "}", betaAfterBrace } = sourceA;\n'
+        'const { defaultBraceB = "\\"}", gammaAfterBrace } = sourceB;\n'
+        "const cfg = { propName: 1 };\n"
+        "if ({ notEqA: 1 } == otherObj) {}\n"
+        "if ({ notEqB: 1 } === otherObj) {}\n"
+        "const fnArrow = () => ({ notArrowProp: 1 });\n"
+    )
+    decls = extract_declarations(code, "edge.ts")
+    assert {
+        "alpha",
+        "gamma",
+        "outerFn",
+        "inputObj",
+        "innerAlpha",
+        "innerBeta",
+        "defaultBraceA",
+        "betaAfterBrace",
+        "defaultBraceB",
+        "gammaAfterBrace",
+        "cfg",
+        "fnArrow",
+    } <= decls
+    assert {"propName", "notEqA", "notEqB", "notArrowProp"}.isdisjoint(decls)
+
+    # Large-file (~3,000 lines) scaling sanity without wall-clock assertions
+    blocks = [
+        (
+            f"export function handler_{i}(param_{i}: number) {{\n"
+            f"    const {{ field_{i} }} = source_{i};\n"
+            f"    const cfg_{i} = {{ litKey_{i}: param_{i} }};\n"
+            f"    return cfg_{i};\n"
+            f"}}\n"
+        )
+        for i in range(600)
+    ]
+    large_code = "".join(blocks)
+    large_decls = extract_declarations(large_code, "large.ts")
+    assert {"handler_0", "param_0", "field_0", "cfg_0", "handler_599", "field_599"} <= large_decls
+    assert "litKey_0" not in large_decls
+    assert "litKey_599" not in large_decls
+
+
+def test_extract_declarations_js_paren_and_func_paren_proxies(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    class _FinditerProxy:
+        def __init__(self, real_pattern):
+            self._real = real_pattern
+            self.calls: list[tuple[int, int, int]] = []
+
+        def finditer(self, text: str, pos: int = 0, endpos: int | None = None):
+            actual_endpos = len(text) if endpos is None else endpos
+            self.calls.append((len(text), pos, actual_endpos))
+            if endpos is None:
+                return self._real.finditer(text, pos)
+            return self._real.finditer(text, pos, endpos)
+
+    # 1. Combined multi-function TS fixture: single _JS_PAREN_RE.finditer pass + exact decls
+    paren_proxy = _FinditerProxy(symbol_checker._JS_PAREN_RE)
+    monkeypatch.setattr(symbol_checker, "_JS_PAREN_RE", paren_proxy)
+    fixture = (
+        'export function parse_0(prefix: string = "("): string {\n'
+        "    // const fakeDecl = 1;\n"
+        '    const msg = "const fakeDecl = 2;";\n'
+        "    return prefix + msg;\n"
+        "}\n"
+        "function outer(cb = function inner(paramA) { return paramA; }) {\n"
+        "    return cb;\n"
+        "}\n"
+        "function broken_0(alpha_0, beta_0\n"
+    )
+    decls = extract_declarations(fixture, "combined.ts")
+    assert len(paren_proxy.calls) == 1
+    assert {"parse_0", "prefix", "broken_0", "alpha_0", "beta_0", "outer", "inner", "paramA"} <= decls
+    assert "fakeDecl" not in decls
+
+    # 2. _JS_FUNC_PAREN_RE rfind("(") ReDoS guard: zero calls when no "(" exists
+    func_proxy_none = _FinditerProxy(symbol_checker._JS_FUNC_PAREN_RE)
+    paren_proxy_none = _FinditerProxy(symbol_checker._JS_PAREN_RE)
+    monkeypatch.setattr(symbol_checker, "_JS_FUNC_PAREN_RE", func_proxy_none)
+    monkeypatch.setattr(symbol_checker, "_JS_PAREN_RE", paren_proxy_none)
+    no_paren_code = "function " * 100 + "\nconst keepMe = 1;\n"
+    decls_none = extract_declarations(no_paren_code, "noparen.ts")
+    assert len(func_proxy_none.calls) == 0
+    assert len(paren_proxy_none.calls) == 0
+    assert "keepMe" in decls_none
+
+    # 3. _JS_FUNC_PAREN_RE bounded endpos on trailing "function " spam
+    func_proxy_bound = _FinditerProxy(symbol_checker._JS_FUNC_PAREN_RE)
+    monkeypatch.setattr(symbol_checker, "_JS_FUNC_PAREN_RE", func_proxy_bound)
+    prefix_up_to_paren = "function alpha("
+    bounded_code = f"{prefix_up_to_paren}paramOne) {{}} " + "function " * 50
+    decls_bound = extract_declarations(bounded_code, "bounded.ts")
+    assert len(func_proxy_bound.calls) == 1
+    _, _, observed_endpos = func_proxy_bound.calls[0]
+    assert observed_endpos == len(prefix_up_to_paren) < len(normalize_lf(bounded_code))
+    assert {"alpha", "paramOne"} <= decls_bound
+
+
+def test_extract_declarations_js_import_es2022_and_unclosed_param_cap():
+    # 1. _JS_IMPORT_RE [^{}]+ & ES2022 string-literal export alias
+    imp_code = (
+        "import { unclosedFoo\n"
+        'import { origName as aliasName, directName, "my-export" as strAlias } from \'mod\';\n'
+    )
+    decls_imp = extract_declarations(imp_code, "app.ts")
+    assert {"aliasName", "directName", "strAlias"} <= decls_imp
+    assert "unclosedFoo" not in decls_imp
+    assert "as strAlias" not in decls_imp
+
+    # 2. _JS_UNCLOSED_PARAM_CAP = 512 & mid-identifier boundary step-back
+    header = "function broken("
+    open_idx = len(header) - 1
+    first_part = "alphaParam, "
+    straddle_ident = "longIdentifierName"
+    # Place straddle_ident so open_idx + 512 falls strictly inside it
+    pad_len = (open_idx + 512) - (len(header) + len(first_part)) - 6
+    assert pad_len > 0
+    unclosed_code = f"{header}{first_part}{' ' * pad_len}{straddle_ident}, beyondCapParam"
+    decls_cap = extract_declarations(unclosed_code, "cap.ts")
+    assert "alphaParam" in decls_cap
+    assert "beyondCapParam" not in decls_cap
+    for cut in range(1, len(straddle_ident) + 1):
+        assert straddle_ident[:cut] not in decls_cap
+
+
+def test_extract_declarations_js_eq_after_brace_zero_slice_proxy(monkeypatch):
+    from patchitright_mcp import symbol_checker
+
+    class _MatchProxy:
+        def __init__(self, real_pattern):
+            self._real = real_pattern
+            self.calls: list[tuple[str, int]] = []
+
+        def match(self, text: str, pos: int = 0):
+            self.calls.append((text, pos))
+            return self._real.match(text, pos)
+
+    eq_proxy = _MatchProxy(symbol_checker._JS_EQ_AFTER_BRACE_RE)
+    monkeypatch.setattr(symbol_checker, "_JS_EQ_AFTER_BRACE_RE", eq_proxy)
+
+    code = (
+        "function sample(obj) {\n"
+        "    const { alpha, nested: { gamma } } = obj;\n"
+        "    const cfg = { propKey: 1 };\n"
+        "    const c1 = { notDeclA: 1 } == other;\n"
+        "    const c2 = { notDeclB: 1 } === other;\n"
+        "    const c3 = { notDeclC: 1 } => other;\n"
+        "    return [alpha, gamma, cfg, c1, c2, c3];\n"
+        "}"
+    )
+    norm_len = len(normalize_lf(code))
+    decls = extract_declarations(code, "test.ts")
+    assert len(eq_proxy.calls) >= 2
+    assert all(len(text) == norm_len and 0 < pos <= norm_len for text, pos in eq_proxy.calls)
+    assert {"alpha", "gamma", "cfg"} <= decls
+    assert {"propKey", "notDeclA", "notDeclB", "notDeclC"}.isdisjoint(decls)
+
+
+def test_extract_declarations_py_null_byte_value_error_fallback():
+    decls = extract_declarations("def valid_fn():\n    kept_var = 1\x00\n", "null_byte.py")
+    assert "valid_fn" in decls
+    assert "kept_var" in decls
