@@ -1131,3 +1131,109 @@ def test_restore_guards_reject_mid_path_traversal_and_symlinks_before_resolve(tm
         return
     assert tx._restore_from_backup_file(seed_bak, link_target) is False
     assert victim.read_text(encoding="utf-8") == "ORIGINAL_VICTIM\n"
+
+
+def test_read_file_snapshot_dict_scoped_cache_lock_and_concurrent_miss_race(tmp_path):
+    """read_file_snapshot holds cache_lock strictly around dict ops, never across disk I/O, and uses setdefault."""
+    import threading
+
+    from patchitright_mcp.transaction import read_file_snapshot
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.enter_count = 0
+            self.exit_count = 0
+            self.held = False
+
+        def reset(self) -> None:
+            self.enter_count = 0
+            self.exit_count = 0
+
+        def __enter__(self) -> None:
+            self._lock.acquire()
+            self.enter_count += 1
+            self.held = True
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            self.held = False
+            self.exit_count += 1
+            self._lock.release()
+
+    tracking_lock = _TrackingLock()
+    cache: dict[str, bytes | None] = {}
+    sample = tmp_path / "sample.txt"
+    sample.write_bytes(b"hello\n")
+
+    real_read_bytes = Path.read_bytes
+    read_calls = 0
+    lock_held_during_read: list[bool] = []
+
+    def _spy_read_bytes(self_path: Path) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        lock_held_during_read.append(tracking_lock.held)
+        return real_read_bytes(self_path)
+
+    with patch.object(Path, "read_bytes", _spy_read_bytes):
+        # 1. Cache miss: lock released across read_bytes, 2 lock acquisitions (get + setdefault)
+        snap, err = read_file_snapshot(sample, raw_bytes_cache=cache, cache_lock=tracking_lock)
+        assert err is None and snap is not None
+        assert snap.raw_bytes == b"hello\n"
+        assert lock_held_during_read == [False]
+        assert read_calls == 1
+        assert tracking_lock.enter_count == 2
+        assert tracking_lock.exit_count == 2
+        assert not tracking_lock.held
+
+        # 2. Cache hit (populated bytes): 1 lock acquisition, 0 new disk reads
+        tracking_lock.reset()
+        snap_hit, err_hit = read_file_snapshot(sample, raw_bytes_cache=cache, cache_lock=tracking_lock)
+        assert err_hit is None and snap_hit is not None
+        assert snap_hit.raw_bytes == b"hello\n"
+        assert read_calls == 1
+        assert tracking_lock.enter_count == 1
+        assert tracking_lock.exit_count == 1
+
+        # 3. Missing file miss then cached None hit via _UNSET sentinel
+        missing = tmp_path / "missing.txt"
+        tracking_lock.reset()
+        snap_miss_none, err_none = read_file_snapshot(missing, raw_bytes_cache=cache, cache_lock=tracking_lock)
+        assert err_none is None and snap_miss_none is not None
+        assert snap_miss_none.exists is False
+        assert snap_miss_none.raw_bytes is None
+        assert read_calls == 2
+        assert lock_held_during_read == [False, False]
+        assert tracking_lock.enter_count == 2
+        assert tracking_lock.exit_count == 2
+
+        tracking_lock.reset()
+        snap_hit_none, err_none2 = read_file_snapshot(missing, raw_bytes_cache=cache, cache_lock=tracking_lock)
+        assert err_none2 is None and snap_hit_none is not None
+        assert snap_hit_none.exists is False
+        assert snap_hit_none.raw_bytes is None
+        assert read_calls == 2
+        assert tracking_lock.enter_count == 1
+        assert tracking_lock.exit_count == 1
+
+    # 4. Simulated concurrent miss race: pre-populate canonical bytes inside read_bytes
+    race_file = tmp_path / "race.txt"
+    race_file.write_bytes(b"racy-disk\n")
+    race_norm_key = os.path.normcase(str(race_file.resolve()))
+    race_cache: dict[str, bytes | None] = {}
+    tracking_lock.reset()
+
+    def _racy_read_bytes(self_path: Path) -> bytes:
+        assert not tracking_lock.held
+        race_cache[race_norm_key] = b"canonical\n"
+        return b"racy-disk\n"
+
+    with patch.object(Path, "read_bytes", _racy_read_bytes):
+        race_snap, race_err = read_file_snapshot(race_file, raw_bytes_cache=race_cache, cache_lock=tracking_lock)
+
+    assert race_err is None and race_snap is not None
+    assert race_snap.raw_bytes == b"canonical\n"
+    assert race_snap.content == "canonical\n"
+    assert race_cache[race_norm_key] == b"canonical\n"
+    assert tracking_lock.enter_count == 2
+    assert tracking_lock.exit_count == 2

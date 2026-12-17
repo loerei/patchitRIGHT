@@ -45,6 +45,11 @@ def set_current_cancel_event(event: Optional[threading.Event]) -> None:
     _cancel_local.cancel_event = event
 
 
+def get_current_cancel_event() -> Optional[threading.Event]:
+    """Return the timeout cancellation event bound to the current thread, or None."""
+    return getattr(_cancel_local, "cancel_event", None)
+
+
 def is_current_op_cancelled() -> bool:
     """Return True if the current worker thread's operation has timed out."""
     event: Optional[threading.Event] = getattr(_cancel_local, "cancel_event", None)

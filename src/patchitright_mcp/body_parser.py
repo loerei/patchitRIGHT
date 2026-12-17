@@ -9,8 +9,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,16 @@ class BodyRange:
     delimiter_type: str = "brace"  # "brace", "indent", "tag", "expression"
 
 
+@dataclass(frozen=True, slots=True)
+class ParsedTreeContext:
+    """Immutable tree-sitter parse context coupled to LF-normalized text and language."""
+
+    tree: Any
+    source_bytes: bytes
+    norm_source: str
+    language: str
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -122,6 +133,29 @@ def is_treesitter_size_exceeded(file_content: str) -> bool:
     line_count = file_content.count("\n") + 1
     large_file, _ = _check_large_file(file_content, line_count)
     return large_file
+
+
+_TS_PARSER_LOCAL = threading.local()
+
+
+def get_treesitter_parser(language: str):
+    """Return a thread-local tree-sitter Parser for language (safe across worker threads)."""
+    from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
+
+    try:
+        key = (language, get_parser)
+        hash(key)
+    except TypeError:
+        return get_parser(language)
+    parsers: dict[tuple[str, Any], Any] | None = getattr(_TS_PARSER_LOCAL, "parsers", None)
+    if parsers is None:
+        parsers = {}
+        _TS_PARSER_LOCAL.parsers = parsers
+    parser = parsers.get(key)
+    if parser is None:
+        parser = get_parser(language)
+        parsers[key] = parser
+    return parser
 
 
 def _check_large_file(source: str, line_count: int) -> tuple[bool, int]:
@@ -139,10 +173,18 @@ def _run_tree_sitter_safe(
     language: str,
     symbol_start_line: int,
     symbol_end_line: int,
+    *,
+    parsed_context: Optional[ParsedTreeContext] = None,
 ) -> Optional[BodyRange]:
     """Execute _try_tree_sitter catching exceptions safely."""
     try:
-        return _try_tree_sitter(source, language, symbol_start_line, symbol_end_line)
+        return _try_tree_sitter(
+            source,
+            language,
+            symbol_start_line,
+            symbol_end_line,
+            parsed_context=parsed_context,
+        )
     except ImportError:
         logger.warning(
             "tree-sitter-language-pack not available; falling back to bracket matching."
@@ -159,6 +201,8 @@ def get_body_range(
     file_path: str,
     symbol_start_line: int,
     symbol_end_line: int,
+    *,
+    parsed_context: Optional[ParsedTreeContext] = None,
 ) -> BodyRange:
     """Return the body range for the function at the given symbol line range.
 
@@ -184,12 +228,21 @@ def get_body_range(
             f"Supported: {', '.join(sorted(EXTENSION_TO_LANGUAGE.keys()))}"
         )
 
-    lines = source.split("\n")
-    line_count = len(lines)
-    large_file, byte_count = _check_large_file(source, line_count)
+    line_count = source.count("\n") + 1
+    if parsed_context is not None and parsed_context.language == language:
+        byte_count = len(parsed_context.source_bytes)
+        large_file = line_count > MAX_LINES_FOR_TREESITTER or byte_count > MAX_BYTES_FOR_TREESITTER
+    else:
+        large_file, byte_count = _check_large_file(source, line_count)
 
     if not large_file:
-        result = _run_tree_sitter_safe(source, language, symbol_start_line, symbol_end_line)
+        result = _run_tree_sitter_safe(
+            source,
+            language,
+            symbol_start_line,
+            symbol_end_line,
+            parsed_context=parsed_context,
+        )
         if result is not None:
             return result
     else:
@@ -435,15 +488,19 @@ def _try_tree_sitter(
     language: str,
     symbol_start_line: int,
     symbol_end_line: int,
+    *,
+    parsed_context: Optional[ParsedTreeContext] = None,
 ) -> Optional[BodyRange]:
     """Parse with tree-sitter and find the function body overlapping the target range."""
-    from tree_sitter_language_pack import get_parser  # type: ignore[import-untyped]
-
-    parser = get_parser(language)
-    source_bytes = source.encode("utf-8")
-    tree = parser.parse(source_bytes)
-
-    lines = source.split("\n")
+    if parsed_context is not None and parsed_context.language == language:
+        tree = parsed_context.tree
+        source_bytes = parsed_context.source_bytes
+        lines = parsed_context.norm_source.split("\n")
+    else:
+        parser = get_treesitter_parser(language)
+        source_bytes = source.encode("utf-8")
+        tree = parser.parse(source_bytes)
+        lines = source.split("\n")
 
     # 0-indexed target range.
     target_start = symbol_start_line - 1
@@ -458,7 +515,8 @@ def _try_tree_sitter(
         (outermost) one because the symbol range describes the whole
         symbol, not an inner nested function.
         """
-        best = None
+        if node.end_point[0] < target_start or node.start_point[0] > target_end:
+            return None
 
         # In C/C++, function declarations in header files (prototypes) are parsed as "function_declaration".
         # We need to recognize them to raise a ValueError, but _find_best_function should only return nodes that actually have a body.
@@ -470,8 +528,9 @@ def _try_tree_sitter(
             if n_start >= target_start and n_end <= target_end:
                 body = _get_node_body(node, language)
                 if body is not None:
-                    best = (node, body)
+                    return (node, body)
 
+        best = None
         for child in node.children:
             result = _find_best_function(child)
             if result is not None:
@@ -482,9 +541,7 @@ def _try_tree_sitter(
                 else:
                     _, prev_body = best
                     _, new_body = result
-                    prev_span = prev_body.end_byte - prev_body.start_byte
-                    new_span = new_body.end_byte - new_body.start_byte
-                    if new_span > prev_span:
+                    if (new_body.end_byte - new_body.start_byte) > (prev_body.end_byte - prev_body.start_byte):
                         best = result
 
         return best
@@ -494,6 +551,8 @@ def _try_tree_sitter(
     if match is None:
         # Check if there's a function node without a body (abstract / interface).
         def _has_bodiless_function(node) -> bool:
+            if node.end_point[0] < target_start or node.start_point[0] > target_end:
+                return False
             if (
                 node.type in FUNCTION_LIKE_TYPES
                 or node.type in ("function_signature", "method_signature", "abstract_method_signature")

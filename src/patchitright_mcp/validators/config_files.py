@@ -21,10 +21,13 @@ class JsonValidator(BaseValidator):
     """Validator adapter for JSON and JSONC files using the spec-compliant json5 parser (or json fallback)."""
 
     def _parse_content(self, text: str, filename: str):
-        if filename.endswith((".jsonc", ".json5")):
-            if json5 is not None:
-                return json5.loads(text)
-            return json.loads(text)
+        if filename.lower().endswith((".jsonc", ".json5")):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                if json5 is not None:
+                    return json5.loads(text)
+                raise
         try:
             return json.loads(text)
         except json.JSONDecodeError as e:
@@ -40,17 +43,15 @@ class JsonValidator(BaseValidator):
         if not content.strip():
             return
 
-        # Check if original content was valid JSON/JSONC
-        if original_content.strip():
-            try:
-                self._parse_content(original_content, filename)
-            except Exception:
-                # Original content was already invalid, skip syntax validation
-                return
-
         try:
             self._parse_content(content, filename)
+            return
         except Exception as e:
+            if original_content.strip():
+                try:
+                    self._parse_content(original_content, filename)
+                except Exception:
+                    return
             line = getattr(e, "lineno", None)
             column = getattr(e, "colno", None)
             msg = getattr(e, "msg", str(e))
@@ -77,16 +78,15 @@ class TomlValidator(BaseValidator):
         if tomllib is None:
             return
 
-        if original_content.strip():
-            try:
-                tomllib.loads(original_content)
-            except Exception:
-                # Original content was already invalid, skip syntax validation
-                return
-
         try:
             tomllib.loads(content)
+            return
         except Exception as e:
+            if original_content.strip():
+                try:
+                    tomllib.loads(original_content)
+                except Exception:
+                    return
             line = None
             column = None
             err_msg = str(e)
@@ -98,7 +98,7 @@ class TomlValidator(BaseValidator):
                 message=f"TOML Syntax Error: {err_msg}",
                 filename=filename,
                 line=line,
-                column=column
+                column=column,
             )
 
 
@@ -110,24 +110,23 @@ class YamlValidator(BaseValidator):
             return
         try:
             import yaml
+        except ImportError:
+            return
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        try:
+            yaml.load(content, Loader=loader)
+            return
+        except Exception as e:
             if original_content.strip():
                 try:
-                    yaml.safe_load(original_content)
+                    yaml.load(original_content, Loader=loader)
                 except Exception:
                     return
-            yaml.safe_load(content)
-        except ImportError:
-            # Degrade gracefully if PyYAML is not installed
-            pass
-        except Exception as e:
-            line = None
-            column = None
-            if hasattr(e, "problem_mark") and e.problem_mark is not None:
-                line = e.problem_mark.line + 1
-                column = e.problem_mark.column + 1
+            line = e.problem_mark.line + 1 if getattr(e, "problem_mark", None) is not None else None
+            column = e.problem_mark.column + 1 if getattr(e, "problem_mark", None) is not None else None
             raise SyntaxValidationError(
                 message=f"YAML Syntax Error: {e}",
                 filename=filename,
                 line=line,
-                column=column
+                column=column,
             )

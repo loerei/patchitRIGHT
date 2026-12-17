@@ -1,8 +1,8 @@
 import ast
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+from ._tool_lookup import get_tool_lookup_cache
 from .base import BaseValidator
 from .errors import SyntaxValidationError
 
@@ -10,20 +10,20 @@ class PythonValidator(BaseValidator):
     """Validator adapter for Python using built-in ast module and local Ruff CLI."""
 
     def validate(self, content: str, filename: str, original_content: str = "") -> None:
-        # Only validate syntax if the original file was valid Python code
-        try:
-            ast.parse(original_content)
-        except SyntaxError:
-            return
-
         try:
             ast.parse(content)
-        except SyntaxError as e:
+            return
+        except (SyntaxError, ValueError) as e:
+            if original_content:
+                try:
+                    ast.parse(original_content)
+                except (SyntaxError, ValueError):
+                    return
             raise SyntaxValidationError(
                 message=str(e),
                 filename=filename,
-                line=e.lineno,
-                column=e.offset
+                line=getattr(e, "lineno", None),
+                column=getattr(e, "offset", None),
             )
 
     def lint(self, content: str, filename: str, ignore_format: bool = False, ignore_codesmell: bool = False) -> list[str]:
@@ -31,7 +31,8 @@ class PythonValidator(BaseValidator):
             return []
 
         executable_dir = Path(sys.executable).parent
-        ruff_exe = shutil.which("ruff", path=str(executable_dir)) or shutil.which("ruff")
+        cache = get_tool_lookup_cache()
+        ruff_exe = cache.resolve_which("ruff", path=str(executable_dir)) or cache.resolve_which("ruff")
         if not ruff_exe:
             return []
 

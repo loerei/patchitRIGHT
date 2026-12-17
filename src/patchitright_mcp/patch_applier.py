@@ -22,11 +22,12 @@ def _apply_patch_content(
     try:
         patched_file = engine.apply_unified_patch(patch_content)
         from .symbol_checker import extract_net_diff_declarations, detect_net_omitted_symbols
-        deleted_syms = extract_net_diff_declarations(patch_content, target_file)
         diff_sym_warnings = detect_net_omitted_symbols(
             patched_content=patched_file,
-            deleted_symbols=deleted_syms,
+            deleted_symbols=None,
             filename=target_file,
+            original_content=file_content,
+            deleted_symbols_factory=lambda: extract_net_diff_declarations(patch_content, target_file),
         )
         linter_warnings = list(diff_sym_warnings) + list(getattr(engine, "linter_warnings", []))
         filtered_warnings = ValidationService.filter_warnings(linter_warnings)
@@ -266,6 +267,7 @@ def _process_single_file_in_memory(
                         line_filter=r.get("line_filter"),
                         did_you_mean=is_suggest,
                         validate=False,
+                        check_symbols=(len(sorted_resolved_items) == 1),
                         auto_indent=bool(r.get("auto_indent", auto_indent)),
                         expected_occurrences=r.get("expected_occurrences", expected_occurrences),
                     )
@@ -287,16 +289,18 @@ def _process_single_file_in_memory(
                 last_linter_warnings = list(all_warnings) + list(final_engine.linter_warnings)
 
             if len(sorted_resolved_items) > 1:
-                from .symbol_checker import extract_declarations, detect_net_omitted_symbols
-                deleted_symbols = set()
-                for item in sorted_resolved_items:
-                    r = item.get("r", {})
-                    if "search_content" in r and r["search_content"]:
-                        deleted_symbols.update(extract_declarations(r["search_content"], target_file))
+                from .symbol_checker import detect_net_omitted_symbols
+                removed_slices = [
+                    r["search_content"]
+                    for item in sorted_resolved_items
+                    if (r := item.get("r", {})).get("search_content")
+                ]
                 net_warnings = detect_net_omitted_symbols(
                     patched_content=temp_content,
-                    deleted_symbols=deleted_symbols,
+                    deleted_symbols=None,
                     filename=target_file,
+                    original_content=contents,
+                    removed_slices=removed_slices,
                 )
                 last_linter_warnings.extend(net_warnings)
 

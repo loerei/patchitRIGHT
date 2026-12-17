@@ -236,3 +236,46 @@ def test_lint_file_unregistered_extension():
     assert service.lint_file("file.unknown_extension", "content") == []
 
 
+def test_lint_file_ignore_lint_biome_format_integration(monkeypatch):
+    """Real ValidationService -> JsTsValidator/JsonValidator -> filter_warnings under PATCHITRIGHT_IGNORE_WARNINGS=lint."""
+    from unittest.mock import MagicMock, patch
+
+    from patchitright_mcp.validators._tool_lookup import clear_tool_lookup_cache
+
+    monkeypatch.setenv("PATCHITRIGHT_IGNORE_WARNINGS", "lint")
+    service = ValidationService()
+
+    clear_tool_lookup_cache()
+    try:
+        with patch("shutil.which", return_value="/usr/bin/biome"), patch("subprocess.run") as mock_run:
+            # 1. Clean format (rc=0, formatted source on stdout, empty stderr) -> [] for both .ts and .jsonc
+            mock_run.return_value = MagicMock(
+                returncode=0,
+                stdout="const x = 1;\n",
+                stderr="",
+            )
+            assert service.lint_file("app.ts", "const x = 1;\n") == []
+            assert mock_run.call_args.args[0][1] == "format"
+
+            mock_run.return_value = MagicMock(
+                returncode=0,
+                stdout='{"a": 1}\n',
+                stderr="",
+            )
+            assert service.lint_file("tsconfig.jsonc", '{"a": 1}\n') == []
+            assert mock_run.call_args.args[0][1] == "format"
+
+            # 2. rc=0 with formatter warning on stderr -> preserved and not dropped by filter_warnings
+            mock_run.return_value = MagicMock(
+                returncode=0,
+                stdout="const x = 1;\n",
+                stderr="<stdin>:1:1 Formatter would have printed...\n",
+            )
+            assert service.lint_file("app.ts", "const x = 1;\n") == [
+                "app.ts:1:1 Formatter would have printed..."
+            ]
+    finally:
+        clear_tool_lookup_cache()
+
+
+

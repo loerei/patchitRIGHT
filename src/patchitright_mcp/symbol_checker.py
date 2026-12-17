@@ -1,5 +1,6 @@
 import ast
 import builtins
+from collections.abc import Callable
 import keyword
 import os
 import re
@@ -24,6 +25,44 @@ _PYTHON_BUILTINS = frozenset(dir(builtins)) | frozenset({
 })
 _PYTHON_KEYWORDS = frozenset(keyword.kwlist) | frozenset(getattr(keyword, "softkwlist", ()))
 _PYTHON_NON_DECLS = _PYTHON_BUILTINS | _PYTHON_KEYWORDS | frozenset({"self", "cls"})
+_AST_TYPE_ALIAS = getattr(ast, "TypeAlias", None)
+_AST_MATCH_CASE = getattr(ast, "match_case", None)
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+_PY_COMPOUND_HEADER_RE = re.compile(
+    r"^\s*(?:if|elif|else|for|async|while|with|try|except|finally|def|class|match|case)(?=[\s:*(])(?!\s*\.(?!\d))"
+)
+_PY_MULTILINE_HEADER_CLOSE_RE = re.compile(r"^\s*\)(?:\s*->[^:]+)?:$")
+_ORIG_SCOPE_BAILOUT_NODES: tuple[type[ast.AST], ...] = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+    ast.Global,
+    ast.Nonlocal,
+    *((ast.Match,) if hasattr(ast, "Match") else ()),
+    *((_AST_TYPE_ALIAS,) if _AST_TYPE_ALIAS is not None else ()),
+)
+_REPL_SCOPE_BAILOUT_NODES: tuple[type[ast.AST], ...] = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Global,
+    ast.Nonlocal,
+)
+_ORIG_COMPOUND_BAILOUT_NODES: tuple[type[ast.AST], ...] = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    *((ast.TryStar,) if hasattr(ast, "TryStar") else ()),
+)
 
 DEFAULT_TRANSIENT_SYMBOLS = {
     "err", "val", "key", "id", "req", "res", "data", "item", "config", "buf", "str", "self", "cls"
@@ -57,14 +96,390 @@ def is_supported_file(filename: str) -> bool:
     ext = Path(filename).suffix.lower()
     return ext in SUPPORTED_EXTENSIONS
 
-def _is_escaped(chars: list[str], idx: int) -> bool:
+
+def _exceeds_symbol_check_limits(text: str) -> bool:
+    """Checks MAX_FILE_BYTES / MAX_FILE_LINES bounds without splitlines() or ASCII UTF-8 copies."""
+    if len(text) > MAX_FILE_BYTES:
+        return True
+    line_count = text.count("\n") + (0 if not text or text.endswith("\n") else 1)
+    if line_count > MAX_FILE_LINES:
+        return True
+    if text.isascii():
+        return False
+    return len(text.encode("utf-8")) > MAX_FILE_BYTES
+
+_JS_TOKEN_RE = re.compile(r"//|/\*|['\"`]")
+_PY_TOKEN_RE = re.compile(
+    r'(?<![\w])(?:[rR]?[fFbB]|[fFbB][rR]|[rRuU])(?:"""|\'\'\'|["\'])|"""|\'\'\'|["\'#]'
+)
+_PY_FSTRING_START_RE = re.compile(
+    r'(?<![\w])(?:[rR]?[fF]|[fF][rR])(?:"""|\'\'\'|["\'])'
+)
+_NON_NL_RE = re.compile(r"[^\n]+")
+_JS_TEMPLATE_RE = re.compile(r"`|\$\{")
+_PY_FSTRING_DQ_RE = re.compile(r'["{]')
+_PY_FSTRING_SQ_RE = re.compile(r"['{]")
+_PY_FSTRING_TDQ_RE = re.compile(r'"""|\{')
+_PY_FSTRING_TSQ_RE = re.compile(r"'''|\{")
+_PY_FSTRING_INNER_RE: dict[str, re.Pattern[str]] = {
+    '"': _PY_FSTRING_DQ_RE,
+    "'": _PY_FSTRING_SQ_RE,
+    '"""': _PY_FSTRING_TDQ_RE,
+    "'''": _PY_FSTRING_TSQ_RE,
+}
+_JS_IDENT_RE = re.compile(r"\b([a-zA-Z_$][\w$]*)\b")
+_JS_DECL_RE = re.compile(
+    r"\b(?:const|let|var|function|class|interface|type)\s+([a-zA-Z_$][\w$]*)"
+)
+_JS_FUNC_PAREN_RE = re.compile(r"\b(?:function|constructor)\b[^(]*\(")
+_JS_PAREN_RE = re.compile(r"[()]")
+_JS_ARROW_PARAMS_RE = re.compile(r"\(\s*([a-zA-Z_$][\w$,\s:]*)\)\s*=>")
+_JS_BRACE_RE = re.compile(r"[{}]")
+_JS_EQ_AFTER_BRACE_RE = re.compile(r"\s*=(?![=>])")
+_JS_IMPORT_RE = re.compile(
+    r"\bimport\s+(?:\{([^{}]+)\}|([a-zA-Z_$][a-zA-Z0-9_$]*))\s+from"
+)
+_JS_PARAM_SKIP = frozenset(
+    {"number", "string", "boolean", "any", "void", "object", "const", "let", "var"}
+)
+_JS_UNCLOSED_PARAM_CAP = 512
+
+
+def _mask_span(seg: str) -> str:
+    if "\n" not in seg:
+        return " " * len(seg)
+    return _NON_NL_RE.sub(lambda m: " " * len(m.group(0)), seg)
+
+
+def _is_escaped(text: str, idx: int) -> bool:
     """Returns True if character at idx is preceded by an odd number of backslashes."""
     slash_count = 0
     k = idx - 1
-    while k >= 0 and chars[k] == '\\':
+    while k >= 0 and text[k] == "\\":
         slash_count += 1
         k -= 1
     return (slash_count % 2) != 0
+
+
+def _scan_interp_end(norm: str, start: int, is_python: bool) -> tuple[int, bool]:
+    """Iterative, O(N), zero-recursion scanner from '{' to matching '}'; returns (end_idx, closed)."""
+    n = len(norm)
+    j = start + 1
+
+    if is_python:
+        modes: list[str] = ["expr"]
+        depths: list[int] = [0]
+        fdelims: list[str] = []
+        while j < n and modes:
+            mode = modes[-1]
+            if mode == "fstr":
+                bm = _PY_FSTRING_INNER_RE[fdelims[-1]].search(norm, j)
+                if bm is None:
+                    return n, False
+                b_start, b_end = bm.span()
+                if norm[b_start] == "{":
+                    if b_start + 1 < n and norm[b_start + 1] == "{":
+                        j = b_start + 2
+                    else:
+                        modes.append("expr")
+                        depths.append(0)
+                        j = b_end
+                else:
+                    if _is_escaped(norm, b_start):
+                        j = b_start + 1
+                    else:
+                        modes.pop()
+                        depths.pop()
+                        fdelims.pop()
+                        j = b_end
+                continue
+
+            ch = norm[j]
+            if mode == "fmt":
+                if ch == "{":
+                    modes.append("expr")
+                    depths.append(0)
+                elif ch == "}":
+                    modes.pop()
+                    depths.pop()
+                j += 1
+                continue
+
+            if ch in ("f", "F", "r", "R"):
+                fm = _PY_FSTRING_START_RE.match(norm, j)
+                if fm is not None:
+                    ftok = fm.group(0)
+                    fdelim = ftok[-3:] if ftok.endswith(('"""', "'''")) else ftok[-1]
+                    modes.append("fstr")
+                    depths.append(0)
+                    fdelims.append(fdelim)
+                    j = fm.end()
+                    continue
+
+            if ch in ('"', "'"):
+                if norm.startswith('"""', j) or norm.startswith("'''", j):
+                    q3 = norm[j : j + 3]
+                    k = j + 3
+                    while k < n:
+                        close = norm.find(q3, k)
+                        if close == -1:
+                            return n, False
+                        if _is_escaped(norm, close):
+                            k = close + 1
+                            continue
+                        j = close + 3
+                        break
+                    else:
+                        return n, False
+                    continue
+                q = ch
+                j += 1
+                while j < n:
+                    q_idx = norm.find(q, j)
+                    if q_idx == -1:
+                        return n, False
+                    if _is_escaped(norm, q_idx):
+                        j = q_idx + 1
+                        continue
+                    j = q_idx + 1
+                    break
+                else:
+                    return n, False
+                continue
+
+            if ch == "#":
+                nl = norm.find("\n", j)
+                if nl == -1:
+                    return n, False
+                j = nl + 1
+                continue
+
+            if ch in ("(", "["):
+                depths[-1] += 1
+            elif ch in (")", "]"):
+                if depths[-1] > 0:
+                    depths[-1] -= 1
+            elif ch == ":" and mode == "expr" and depths[-1] == 0:
+                modes[-1] = "fmt"
+            elif ch == "{":
+                modes.append("dict")
+                depths.append(0)
+            elif ch == "}":
+                modes.pop()
+                depths.pop()
+            j += 1
+        return j, not modes
+
+    js_frames: list[str] = ["brace"]
+    while j < n and js_frames:
+        mode = js_frames[-1]
+        if mode == "template":
+            bm = _JS_TEMPLATE_RE.search(norm, j)
+            if bm is None:
+                return n, False
+            b_start, b_end = bm.span()
+            if norm[b_start] == "`":
+                if _is_escaped(norm, b_start):
+                    j = b_start + 1
+                else:
+                    js_frames.pop()
+                    j = b_end
+            else:
+                if _is_escaped(norm, b_start):
+                    j = b_end
+                else:
+                    js_frames.append("brace")
+                    j = b_end
+            continue
+
+        ch = norm[j]
+        if ch in ('"', "'"):
+            q = ch
+            j += 1
+            while j < n:
+                q_idx = norm.find(q, j)
+                if q_idx == -1:
+                    return n, False
+                if _is_escaped(norm, q_idx):
+                    j = q_idx + 1
+                    continue
+                j = q_idx + 1
+                break
+            else:
+                return n, False
+            continue
+        if ch == "/" and j + 1 < n:
+            nxt = norm[j + 1]
+            if nxt == "/":
+                nl = norm.find("\n", j + 2)
+                if nl == -1:
+                    return n, False
+                j = nl + 1
+                continue
+            if nxt == "*":
+                close = norm.find("*/", j + 2)
+                if close == -1:
+                    return n, False
+                j = close + 2
+                continue
+        if ch == "`":
+            js_frames.append("template")
+        elif ch == "{":
+            js_frames.append("brace")
+        elif ch == "}":
+            js_frames.pop()
+        j += 1
+    return j, not js_frames
+
+
+def _scan_comments_and_strings(norm: str, is_python: bool) -> tuple[str, bool]:
+    """
+    Strictly linear-time comment and string masking scanner preserving exact length and newlines.
+    Returns (masked_text, ended_in_unclosed_string).
+    """
+    n = len(norm)
+    token_re = _PY_TOKEN_RE if is_python else _JS_TOKEN_RE
+    out: list[str] = []
+    pos = 0
+    last = 0
+    ended_unclosed = False
+
+    while pos < n:
+        m = token_re.search(norm, pos)
+        if m is None:
+            break
+        start, end = m.span()
+        tok = m.group(0)
+        if start > last:
+            out.append(norm[last:start])
+
+        if is_python and tok == "#":
+            nl = norm.find("\n", end)
+            stop = n if nl == -1 else nl
+            out.append(" " * (stop - start))
+            pos = last = stop
+        elif not is_python and tok == "//":
+            nl = norm.find("\n", end)
+            stop = n if nl == -1 else nl
+            out.append(" " * (stop - start))
+            pos = last = stop
+        elif not is_python and tok == "/*":
+            close = norm.find("*/", start + 2)
+            stop = n if close == -1 else close + 2
+            out.append(_mask_span(norm[start:stop]))
+            pos = last = stop
+        elif is_python and any(ch in ("f", "F") for ch in tok[:-1]):
+            delim = tok[-3:] if tok.endswith(('"""', "'''")) else tok[-1]
+            body_re = _PY_FSTRING_INNER_RE[delim]
+            out.append(" " * len(tok))
+            cur = end
+            closed = False
+            while cur < n:
+                bm = body_re.search(norm, cur)
+                if bm is None:
+                    out.append(_mask_span(norm[cur:n]))
+                    cur = n
+                    break
+                b_start, b_end = bm.span()
+                if norm[b_start] == "{":
+                    out.append(_mask_span(norm[cur:b_start]))
+                    if b_start + 1 < n and norm[b_start + 1] == "{":
+                        out.append("  ")
+                        cur = b_start + 2
+                        continue
+                    interp_end, interp_closed = _scan_interp_end(norm, b_start, is_python=True)
+                    out.append(norm[b_start:interp_end])
+                    cur = interp_end
+                    if not interp_closed:
+                        break
+                else:
+                    if _is_escaped(norm, b_start):
+                        out.append(_mask_span(norm[cur : b_start + 1]))
+                        cur = b_start + 1
+                        continue
+                    out.append(_mask_span(norm[cur:b_end]))
+                    cur = b_end
+                    closed = True
+                    break
+            if not closed:
+                ended_unclosed = True
+            pos = last = cur
+        elif is_python and tok.endswith(('"""', "'''")):
+            delim = tok[-3:]
+            cur = end
+            closed = False
+            while cur < n:
+                close = norm.find(delim, cur)
+                if close == -1:
+                    cur = n
+                    break
+                if _is_escaped(norm, close):
+                    cur = close + 1
+                    continue
+                cur = close + 3
+                closed = True
+                break
+            if not closed:
+                ended_unclosed = True
+            out.append(_mask_span(norm[start:cur]))
+            pos = last = cur
+        elif not is_python and tok == "`":
+            out.append(" ")
+            cur = start + 1
+            closed = False
+            while cur < n:
+                bm = _JS_TEMPLATE_RE.search(norm, cur)
+                if bm is None:
+                    out.append(_mask_span(norm[cur:n]))
+                    cur = n
+                    break
+                b_start, b_end = bm.span()
+                if norm[b_start] == "`":
+                    if _is_escaped(norm, b_start):
+                        out.append(_mask_span(norm[cur : b_start + 1]))
+                        cur = b_start + 1
+                        continue
+                    out.append(_mask_span(norm[cur:b_end]))
+                    cur = b_end
+                    closed = True
+                    break
+                else:
+                    if _is_escaped(norm, b_start):
+                        out.append(_mask_span(norm[cur:b_end]))
+                        cur = b_end
+                        continue
+                    out.append(_mask_span(norm[cur:b_start]))
+                    interp_end, interp_closed = _scan_interp_end(norm, b_start + 1, is_python=False)
+                    out.append(norm[b_start:interp_end])
+                    cur = interp_end
+                    if not interp_closed:
+                        break
+            if not closed:
+                ended_unclosed = True
+            pos = last = cur
+        else:
+            quote = tok[-1]
+            cur = end
+            closed = False
+            while cur < n:
+                q_idx = norm.find(quote, cur)
+                if q_idx == -1:
+                    cur = n
+                    break
+                if _is_escaped(norm, q_idx):
+                    cur = q_idx + 1
+                    continue
+                cur = q_idx + 1
+                closed = True
+                break
+            if not closed:
+                ended_unclosed = True
+            out.append(_mask_span(norm[start:cur]))
+            pos = last = cur
+
+    if last < n:
+        out.append(norm[last:])
+    return "".join(out), ended_unclosed
 
 
 def mask_comments_and_strings(content: str, filename: str) -> str:
@@ -74,129 +489,14 @@ def mask_comments_and_strings(content: str, filename: str) -> str:
     """
     ext = Path(filename).suffix.lower() if filename else ""
     is_python = ext == ".py"
-    norm = normalize_lf(content)
-    n = len(norm)
-    chars = list(norm)
+    return _scan_comments_and_strings(normalize_lf(content), is_python)[0]
 
-    i = 0
-    while i < n:
-        ch = chars[i]
-
-        # Handle Python docstrings (triple quotes)
-        if is_python and (norm.startswith('"""', i) or norm.startswith("'''", i)):
-            q = norm[i:i+3]
-            chars[i] = chars[i+1] = chars[i+2] = ' '
-            i += 3
-            while i < n:
-                if norm.startswith(q, i):
-                    chars[i] = chars[i+1] = chars[i+2] = ' '
-                    i += 3
-                    break
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle JS Template Literals (`...`) with brace-stack ${expr} unmasking
-        if not is_python and ch == '`':
-            chars[i] = ' '
-            i += 1
-            while i < n:
-                if chars[i] == '`' and not _is_escaped(chars, i):
-                    chars[i] = ' '
-                    i += 1
-                    break
-                if chars[i] == '$' and i + 1 < n and chars[i+1] == '{':
-                    # Interpolation start - keep intact until matching }
-                    i += 2
-                    brace_count = 1
-                    while i < n and brace_count > 0:
-                        if chars[i] == '{':
-                            brace_count += 1
-                        elif chars[i] == '}':
-                            brace_count -= 1
-                        i += 1
-                    continue
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle Python f-strings (f"..." or f'...') with brace-stack {expr} unmasking
-        if is_python and (ch in ('f', 'F')) and i + 1 < n and chars[i+1] in ('"', "'"):
-            quote = chars[i+1]
-            chars[i] = chars[i+1] = ' '
-            i += 2
-            while i < n:
-                if chars[i] == quote and not _is_escaped(chars, i):
-                    chars[i] = ' '
-                    i += 1
-                    break
-                if chars[i] == '{' and (i == 0 or chars[i-1] != '{'):
-                    # Interpolation start - keep intact until matching }
-                    i += 1
-                    brace_count = 1
-                    while i < n and brace_count > 0:
-                        if chars[i] == '{':
-                            brace_count += 1
-                        elif chars[i] == '}':
-                            brace_count -= 1
-                        i += 1
-                    continue
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle standard single and double quoted strings
-        if ch in ('"', "'"):
-            quote = ch
-            chars[i] = ' '
-            i += 1
-            while i < n:
-                if chars[i] == quote and not _is_escaped(chars, i):
-                    chars[i] = ' '
-                    i += 1
-                    break
-                if chars[i] != '\n':
-                    chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle Python comments (#)
-        if is_python and ch == '#':
-            while i < n and chars[i] != '\n':
-                chars[i] = ' '
-                i += 1
-            continue
-
-        # Handle JS/TS comments (// and /* */)
-        if not is_python and ch == '/':
-            if i + 1 < n and chars[i + 1] == '/':
-                while i < n and chars[i] != '\n':
-                    chars[i] = ' '
-                    i += 1
-                continue
-            elif i + 1 < n and chars[i + 1] == '*':
-                chars[i] = ' '
-                chars[i + 1] = ' '
-                i += 2
-                while i < n:
-                    if chars[i] == '*' and i + 1 < n and chars[i + 1] == '/':
-                        chars[i] = ' '
-                        chars[i + 1] = ' '
-                        i += 2
-                        break
-                    if chars[i] != '\n':
-                        chars[i] = ' '
-                    i += 1
-                continue
-
-        i += 1
-
-    return "".join(chars)
-
-def extract_declarations(code_slice: str, filename: str) -> set[str]:
+def extract_declarations(
+    code_slice: str,
+    filename: str,
+    *,
+    _masked_content: str | None = None,
+) -> set[str]:
     """
     Extracts declared identifiers from code_slice based on language semantics.
     """
@@ -245,7 +545,7 @@ def extract_declarations(code_slice: str, filename: str) -> set[str]:
                 elif isinstance(node, ast.ExceptHandler) and node.name:
                     if node.name not in _PYTHON_NON_DECLS:
                         decls.add(node.name)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             # Fallback for partial/incomplete Python code snippets (masked first to avoid prose/string FPs)
             masked = mask_comments_and_strings(dedented, filename)
             for m in re.finditer(r'\bdef\s+([a-zA-Z_]\w*)', masked):
@@ -279,73 +579,105 @@ def extract_declarations(code_slice: str, filename: str) -> set[str]:
                         decls.add(bound)
         decls -= _PYTHON_NON_DECLS
     else:
-        # JS/TS declarations: const/let/var/function/class/interface/type
-        for m in re.finditer(r'\b(?:const|let|var|function|class|interface|type)\s+([a-zA-Z_$][\w$]*)', norm):
+        masked = _masked_content if _masked_content is not None else mask_comments_and_strings(norm, filename)
+
+        # 1. const/let/var/function/class/interface/type
+        for m in _JS_DECL_RE.finditer(masked):
             decls.add(m.group(1))
 
-        # Function & arrow parameters with balanced bracket handling
-        for m in re.finditer(r'\b(?:function|constructor)\b[^(]*\(', norm):
-            params_str = _extract_balanced_group(norm, m.end() - 1, '(', ')')
-            if params_str:
-                for p in re.finditer(r'\b([a-zA-Z_$][\w$]*)\b', params_str):
-                    pname = p.group(1)
-                    if pname not in ("number", "string", "boolean", "any", "void", "object", "const", "let", "var"):
-                        decls.add(pname)
+        # 2. Function & constructor parameters: strictly O(N) via paren stack + disjoint span merge
+        last_paren = masked.rfind("(")
+        if last_paren != -1:
+            func_open_positions = {
+                m.end() - 1
+                for m in _JS_FUNC_PAREN_RE.finditer(masked, 0, last_paren + 1)
+            }
+            if func_open_positions:
+                p_stack: list[int] = []
+                param_spans: list[tuple[int, int]] = []
+                for pm in _JS_PAREN_RE.finditer(masked):
+                    if pm.group(0) == "(":
+                        p_stack.append(pm.start())
+                    elif p_stack:
+                        open_idx = p_stack.pop()
+                        if open_idx in func_open_positions:
+                            close_idx = pm.start()
+                            while param_spans and param_spans[-1][0] > open_idx:
+                                param_spans.pop()
+                            param_spans.append((open_idx + 1, close_idx))
+                unclosed = func_open_positions.intersection(p_stack)
+                if unclosed:
+                    n_masked = len(masked)
+                    for open_idx in unclosed:
+                        cap_end = min(n_masked, open_idx + _JS_UNCLOSED_PARAM_CAP)
+                        if cap_end < n_masked and (masked[cap_end].isalnum() or masked[cap_end] in ("_", "$")):
+                            while cap_end > open_idx + 1 and (
+                                masked[cap_end - 1].isalnum() or masked[cap_end - 1] in ("_", "$")
+                            ):
+                                cap_end -= 1
+                        param_spans.append((open_idx + 1, cap_end))
+                if param_spans:
+                    param_spans.sort()
+                    merged_spans: list[tuple[int, int]] = []
+                    for start, end in param_spans:
+                        if merged_spans and start <= merged_spans[-1][1]:
+                            if end > merged_spans[-1][1]:
+                                merged_spans[-1] = (merged_spans[-1][0], end)
+                        else:
+                            merged_spans.append((start, end))
+                    for start, end in merged_spans:
+                        for p in _JS_IDENT_RE.finditer(masked, start, end):
+                            pname = p.group(1)
+                            if pname not in _JS_PARAM_SKIP:
+                                decls.add(pname)
 
-        for m in re.finditer(r'\(\s*[a-zA-Z_$][\w$,\s:]*\)\s*=>', norm):
-            params_str = _extract_balanced_group(norm, m.start(), '(', ')')
-            if params_str:
-                for p in re.finditer(r'\b([a-zA-Z_$][\w$]*)\b', params_str):
-                    pname = p.group(1)
-                    if pname not in ("number", "string", "boolean", "any", "void", "object", "const", "let", "var"):
-                        decls.add(pname)
+        # 3. Arrow function parameters (zero _extract_balanced_group, zero slicing)
+        for m in _JS_ARROW_PARAMS_RE.finditer(masked):
+            for p in _JS_IDENT_RE.finditer(masked, m.start(1), m.end(1)):
+                pname = p.group(1)
+                if pname not in _JS_PARAM_SKIP:
+                    decls.add(pname)
 
-        # Destructuring with balanced bracket handling
-        for m in re.finditer(r'\{\s*', norm):
-            if re.search(r'\}\s*=', norm[m.start():]):
-                block = _extract_balanced_group(norm, m.start(), '{', '}')
-                for p in re.finditer(r'\b([a-zA-Z_$][\w$]*)\b', block):
-                    decls.add(p.group(1))
+        # 4. Destructuring: strictly O(N) brace stack + zero-slice anchored post-'}' matcher
+        open_stack: list[int] = []
+        accepted_spans: list[tuple[int, int]] = []
+        for m in _JS_BRACE_RE.finditer(masked):
+            if m.group(0) == "{":
+                open_stack.append(m.start())
+            elif open_stack:
+                open_idx = open_stack.pop()
+                close_idx = m.start()
+                if _JS_EQ_AFTER_BRACE_RE.match(masked, close_idx + 1) is not None:
+                    while accepted_spans and accepted_spans[-1][0] > open_idx:
+                        accepted_spans.pop()
+                    accepted_spans.append((open_idx + 1, close_idx))
+        for start, end in accepted_spans:
+            for im in _JS_IDENT_RE.finditer(masked, start, end):
+                decls.add(im.group(1))
 
-        # Imports: import { x as alias } or import alias from 'mod'
-        for m in re.finditer(r'\bimport\s+(?:\{([^}]+)\}|([a-zA-Z_$][a-zA-Z0-9_$]*))\s+from', norm):
+        # 5. Imports ([^{}]+ prevents polynomial backtracking on unclosed '{';
+        #    also handle leading `"as "` produced when ES2022 string-literal export names
+        #    like `import { "my-export" as myAlias } from "mod";` are masked to spaces)
+        for m in _JS_IMPORT_RE.finditer(masked):
             named, default_imp = m.groups()
             if default_imp:
                 decls.add(default_imp)
             if named:
-                for item in named.split(','):
+                for item in named.split(","):
                     item = item.strip()
-                    if ' as ' in item:
-                        alias = item.split(' as ')[1].strip()
+                    if " as " in item:
+                        alias = item.split(" as ", 1)[1].strip()
                         if alias:
                             decls.add(alias)
-                    else:
-                        var_name = item.strip()
-                        if var_name:
-                            decls.add(var_name)
+                    elif item.startswith("as "):
+                        alias = item[3:].strip()
+                        if alias:
+                            decls.add(alias)
+                    elif item:
+                        decls.add(item)
 
     # Filter out transient short symbols
     return {d for d in decls if not is_transient_symbol(d)}
-
-
-def _extract_balanced_group(text: str, start_pos: int, open_ch: str = '(', close_ch: str = ')') -> str:
-    """Extract content of balanced brackets (handles nested parens/braces)."""
-    depth = 0
-    content = []
-    for i in range(start_pos, len(text)):
-        ch = text[i]
-        if ch == open_ch:
-            if depth > 0:
-                content.append(ch)
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return "".join(content)
-            content.append(ch)
-        elif depth > 0:
-            content.append(ch)
-    return "".join(content)
 
 def extract_net_diff_declarations(patch_content: str, filename: str) -> set[str]:
     """Extracts net deleted symbol declarations across unified diff hunks."""
@@ -468,7 +800,7 @@ def _collect_scope_bindings(
         if isinstance(node, ast.ExceptHandler):
             if node.name:
                 bindings.add(node.name)
-        elif hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+        elif _AST_TYPE_ALIAS is not None and isinstance(node, _AST_TYPE_ALIAS):
             if isinstance(node.name, ast.Name):
                 bindings.add(node.name.id)
             return
@@ -478,7 +810,7 @@ def _collect_scope_bindings(
             else:
                 bindings.add(node.id)
             return
-        elif hasattr(ast, "match_case") and isinstance(node, ast.match_case):
+        elif _AST_MATCH_CASE is not None and isinstance(node, _AST_MATCH_CASE):
             _collect_pattern_names(node.pattern)
             if node.guard is not None:
                 _walk(node.guard)
@@ -510,19 +842,17 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
     all_bound: set[str] = set(module_bindings)
     unbound_refs: dict[str, set[int]] = {}
 
-    def _record_load(name_node: ast.Name, visible: set[str]) -> None:
+    def _record_load(name_node: ast.Name, visible: set[str] | frozenset[str]) -> None:
         sym = name_node.id
         if sym in visible or sym in module_bindings or sym in _PYTHON_BUILTINS:
             return
         unbound_refs.setdefault(sym, set()).add(getattr(name_node, "lineno", 1))
 
-    def _type_param_names(node: ast.AST) -> set[str]:
-        names: set[str] = set()
-        for tp in getattr(node, "type_params", ()):
-            tp_name = getattr(tp, "name", None)
-            if isinstance(tp_name, str):
-                names.add(tp_name)
-        return names
+    def _type_param_names(node: ast.AST) -> set[str] | frozenset[str]:
+        tps = getattr(node, "type_params", ())
+        if not tps:
+            return _EMPTY_FROZENSET
+        return {tp.name for tp in tps if isinstance(getattr(tp, "name", None), str)}
 
     def _arg_names(args: ast.arguments) -> set[str]:
         names: set[str] = set()
@@ -537,7 +867,11 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                 names.add(arg.arg)
         return names
 
-    def _visit(node: ast.AST, visible: set[str], closure_visible: set[str]) -> None:
+    def _visit(
+        node: ast.AST,
+        visible: set[str] | frozenset[str],
+        closure_visible: set[str] | frozenset[str],
+    ) -> None:
         nonlocal has_star_import
         if isinstance(node, ast.Name):
             if isinstance(node.ctx, ast.Load):
@@ -548,7 +882,7 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             for dec in node.decorator_list:
                 _visit(dec, visible, closure_visible)
             tp_names = _type_param_names(node)
-            sig_visible = visible | tp_names
+            sig_visible = (visible | tp_names) if tp_names else visible
             for arg in (
                 list(getattr(node.args, "posonlyargs", ()))
                 + list(node.args.args)
@@ -569,9 +903,11 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             body_bindings, body_star = _collect_scope_bindings(node.body, module_bindings, is_module=False)
             if body_star:
                 has_star_import = True
-            local_bindings = body_bindings | _arg_names(node.args) | tp_names
+            local_bindings = body_bindings | _arg_names(node.args)
+            if tp_names:
+                local_bindings |= tp_names
             all_bound.update(local_bindings)
-            fn_visible = closure_visible | local_bindings
+            fn_visible = (closure_visible | local_bindings) if closure_visible else local_bindings
             for stmt in node.body:
                 _visit(stmt, fn_visible, fn_visible)
             return
@@ -580,7 +916,7 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             for dec in node.decorator_list:
                 _visit(dec, visible, closure_visible)
             tp_names = _type_param_names(node)
-            base_visible = visible | tp_names
+            base_visible = (visible | tp_names) if tp_names else visible
             for base in node.bases:
                 _visit(base, base_visible, closure_visible)
             for kw in node.keywords:
@@ -589,11 +925,11 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
             class_bindings, class_star = _collect_scope_bindings(node.body, module_bindings, is_module=False)
             if class_star:
                 has_star_import = True
-            local_bindings = class_bindings | tp_names
+            local_bindings = (class_bindings | tp_names) if tp_names else class_bindings
             all_bound.update(local_bindings)
             # Class body sees class bindings, but methods inside do NOT inherit class scope in LEGB
-            class_visible = closure_visible | local_bindings
-            nested_closure = closure_visible | tp_names
+            class_visible = (closure_visible | local_bindings) if closure_visible else local_bindings
+            nested_closure = (closure_visible | tp_names) if tp_names else closure_visible
             for stmt in node.body:
                 _visit(stmt, class_visible, nested_closure)
             return
@@ -606,7 +942,7 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                     _visit(default, visible, closure_visible)
             params = _arg_names(node.args)
             all_bound.update(params)
-            lam_visible = closure_visible | params
+            lam_visible = (closure_visible | params) if closure_visible else params
             _visit(node.body, lam_visible, lam_visible)
             return
 
@@ -618,14 +954,15 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                 for target_node in ast.walk(gen.target):
                     if isinstance(target_node, ast.Name) and isinstance(target_node.ctx, ast.Store):
                         comp_bindings.add(target_node.id)
-                comp_visible = visible | comp_bindings
+                comp_visible = (visible | comp_bindings) if visible else comp_bindings
+                comp_closure = (closure_visible | comp_bindings) if closure_visible else comp_bindings
                 if idx > 0:
-                    _visit(gen.iter, comp_visible, closure_visible | comp_bindings)
+                    _visit(gen.iter, comp_visible, comp_closure)
                 for if_clause in gen.ifs:
-                    _visit(if_clause, comp_visible, closure_visible | comp_bindings)
+                    _visit(if_clause, comp_visible, comp_closure)
             all_bound.update(comp_bindings)
-            comp_visible = visible | comp_bindings
-            comp_closure = closure_visible | comp_bindings
+            comp_visible = (visible | comp_bindings) if visible else comp_bindings
+            comp_closure = (closure_visible | comp_bindings) if closure_visible else comp_bindings
             if isinstance(node, ast.DictComp):
                 _visit(node.key, comp_visible, comp_closure)
                 _visit(node.value, comp_visible, comp_closure)
@@ -633,18 +970,24 @@ def _analyze_python_scopes(tree: ast.Module) -> tuple[dict[str, set[int]], set[s
                 _visit(node.elt, comp_visible, comp_closure)
             return
 
-        if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+        if _AST_TYPE_ALIAS is not None and isinstance(node, _AST_TYPE_ALIAS):
             tp_names = _type_param_names(node)
-            all_bound.update(tp_names)
-            _visit(node.value, visible | tp_names, closure_visible | tp_names)
+            if tp_names:
+                all_bound.update(tp_names)
+            _visit(
+                node.value,
+                (visible | tp_names) if tp_names else visible,
+                (closure_visible | tp_names) if tp_names else closure_visible,
+            )
             return
 
         for child in ast.iter_child_nodes(node):
             _visit(child, visible, closure_visible)
 
     for stmt in tree.body:
-        _visit(stmt, module_bindings, module_bindings)
+        _visit(stmt, _EMPTY_FROZENSET, _EMPTY_FROZENSET)
 
+    all_bound.update(module_bindings)
     return unbound_refs, all_bound, has_star_import
 
 
@@ -656,7 +999,7 @@ def _detect_python_omitted_symbols(norm_file: str, patched_content: str) -> list
     try:
         before_tree = ast.parse(norm_file)
         after_tree = ast.parse(patched_content)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return None
 
     unbound_before, bound_before, _ = _analyze_python_scopes(before_tree)
@@ -681,6 +1024,149 @@ def _detect_python_omitted_symbols(norm_file: str, patched_content: str) -> list
     return warnings
 
 
+def _min_leading_ws(text: str) -> str | None:
+    min_ws: str | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        ws = line[: len(line) - len(line.lstrip())]
+        if min_ws is None or len(ws) < len(min_ws):
+            min_ws = ws
+    return min_ws
+
+
+def _line_ends_in_unclosed_py_string(line: str) -> bool:
+    return _scan_comments_and_strings(normalize_lf(line), is_python=True)[1]
+
+
+def _has_unbalanced_brackets(line: str) -> bool:
+    stack: list[str] = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for ch in line:
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack[-1] != pairs[ch]:
+                return True
+            stack.pop()
+    return bool(stack)
+
+
+def _has_preceding_continuation(norm_file: str, orig_lines_start: int, filename: str) -> bool:
+    pos = orig_lines_start
+    while pos > 0:
+        line_end = pos - 1  # index of '\n' immediately preceding pos
+        prev_nl = norm_file.rfind("\n", 0, line_end)
+        line_start = prev_nl + 1
+        line = norm_file[line_start:line_end]
+        if line_start >= 2 and norm_file[line_start - 2] == "\\":
+            return True
+        stripped = line.strip()
+        if not stripped:
+            pos = line_start
+            continue
+        if '"""' in line or "'''" in line:
+            if (
+                line.count('"""') % 2 != 0
+                or line.count("'''") % 2 != 0
+                or "\\" in line
+                or "#" in line
+                or '""""' in line
+                or "''''" in line
+            ):
+                return True
+        if stripped.startswith("#"):
+            pos = line_start
+            continue
+        masked_line = mask_comments_and_strings(line, filename).rstrip()
+        if _line_ends_in_unclosed_py_string(line):
+            return True
+        if not masked_line:
+            pos = line_start
+            continue
+        if masked_line.endswith(("(", "[", "{", ",", "\\", "|", "=")):
+            return True
+        if masked_line.endswith("as") and (
+            len(masked_line) == 2 or not f"_{masked_line[-3]}".isidentifier()
+        ):
+            return True
+        if masked_line.endswith(":"):
+            if _PY_COMPOUND_HEADER_RE.match(masked_line) is not None:
+                return _has_unbalanced_brackets(masked_line)
+            if _PY_MULTILINE_HEADER_CLOSE_RE.match(masked_line) is not None:
+                return _has_unbalanced_brackets(masked_line.lstrip()[1:])
+            return True
+        return False
+    return False
+
+
+def _can_short_circuit_python_single_hunk(
+    norm_file: str,
+    match_start: int,
+    match_end: int,
+    norm_replace: str,
+    filename: str,
+) -> bool:
+    """
+    Conservative single-hunk Python fast-path check.
+    Returns True ONLY when skipping full-file LEGB analysis is provably sound.
+    """
+    orig_lines_start = norm_file.rfind("\n", 0, match_start) + 1
+    if match_end > match_start and norm_file[match_end - 1] == "\n":
+        orig_lines_end = match_end
+    else:
+        nl = norm_file.find("\n", match_end)
+        orig_lines_end = len(norm_file) if nl == -1 else nl + 1
+
+    orig_lines = norm_file[orig_lines_start:orig_lines_end]
+    repl_lines = (
+        norm_file[orig_lines_start:match_start]
+        + norm_replace
+        + norm_file[match_end:orig_lines_end]
+    )
+
+    if orig_lines_end < len(norm_file) and repl_lines and not repl_lines.endswith("\n"):
+        return False
+
+    if '"""' in orig_lines or "'''" in orig_lines or '"""' in repl_lines or "'''" in repl_lines:
+        return False
+
+    orig_ws = _min_leading_ws(orig_lines)
+    repl_ws = _min_leading_ws(repl_lines)
+    if orig_ws is not None and repl_ws is not None and orig_ws != repl_ws:
+        return False
+
+    if _has_preceding_continuation(norm_file, orig_lines_start, filename):
+        return False
+
+    try:
+        orig_tree = ast.parse(textwrap.dedent(orig_lines))
+        repl_tree = ast.parse(textwrap.dedent(repl_lines))
+    except (SyntaxError, ValueError):
+        return False
+
+    for stmt in orig_tree.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, (ast.Name, ast.Tuple, ast.List)):
+            return False
+
+    if any(isinstance(node, _ORIG_SCOPE_BAILOUT_NODES) for node in ast.walk(orig_tree)):
+        return False
+
+    if any(isinstance(node, _REPL_SCOPE_BAILOUT_NODES) for node in ast.walk(repl_tree)) or (
+        not repl_tree.body
+        and any(isinstance(node, _ORIG_COMPOUND_BAILOUT_NODES) for node in ast.walk(orig_tree))
+    ):
+        return False
+
+    orig_bindings, orig_star = _collect_scope_bindings(orig_tree.body, set(), is_module=False)
+    if orig_star:
+        return False
+
+    repl_bindings, _ = _collect_scope_bindings(repl_tree.body, set(), is_module=False)
+    non_transient_orig = {s for s in orig_bindings if not is_transient_symbol(s)}
+    return non_transient_orig <= repl_bindings
+
+
 def detect_omitted_symbols(
     file_content: str,
     match_start: int,
@@ -697,14 +1183,20 @@ def detect_omitted_symbols(
         return []
 
     norm_file = normalize_lf(file_content)
-    lines = norm_file.splitlines()
-    if len(lines) > MAX_FILE_LINES or len(norm_file.encode('utf-8')) > MAX_FILE_BYTES:
+    if _exceeds_symbol_check_limits(norm_file):
         return []
 
-    patched_content = norm_file[:match_start] + replace_content + norm_file[match_end:]
+    norm_replace = normalize_lf(replace_content)
+    patched_content = norm_file[:match_start] + norm_replace + norm_file[match_end:]
+    if _exceeds_symbol_check_limits(patched_content):
+        return []
 
     ext = Path(filename).suffix.lower() if filename else ""
     if ext == ".py":
+        if _can_short_circuit_python_single_hunk(
+            norm_file, match_start, match_end, norm_replace, filename
+        ):
+            return []
         py_warnings = _detect_python_omitted_symbols(norm_file, patched_content)
         if py_warnings is not None:
             return py_warnings
@@ -733,28 +1225,63 @@ def detect_omitted_symbols(
 
 def detect_net_omitted_symbols(
     patched_content: str,
-    deleted_symbols: set[str],
-    filename: str
+    deleted_symbols: set[str] | None,
+    filename: str,
+    *,
+    original_content: str | None = None,
+    removed_slices: list[str] | None = None,
+    deleted_symbols_factory: Callable[[], set[str]] | None = None,
 ) -> list[str]:
     """
     Evaluates net symbol omissions across batch replacements on patched_content.
     """
-    if not is_supported_file(filename) or not deleted_symbols:
+    if not is_supported_file(filename):
+        return []
+    if (
+        original_content is None
+        and not deleted_symbols
+        and not removed_slices
+        and deleted_symbols_factory is None
+    ):
         return []
 
     norm_patched = normalize_lf(patched_content)
+    if _exceeds_symbol_check_limits(norm_patched):
+        return []
+
+    norm_original: str | None = None
+    if original_content is not None:
+        norm_original = normalize_lf(original_content)
+        if _exceeds_symbol_check_limits(norm_original):
+            return []
+
     ext = Path(filename).suffix.lower() if filename else ""
+    if ext == ".py" and norm_original is not None:
+        py_warnings = _detect_python_omitted_symbols(norm_original, norm_patched)
+        if py_warnings is not None:
+            return py_warnings
+
+    effective_deleted: set[str] = set(deleted_symbols) if deleted_symbols else set()
+    if removed_slices:
+        for code_slice in removed_slices:
+            if code_slice:
+                effective_deleted.update(extract_declarations(code_slice, filename))
+    if deleted_symbols_factory is not None:
+        effective_deleted.update(deleted_symbols_factory())
+    if not effective_deleted:
+        return []
+
     if ext == ".py":
         try:
             after_tree = ast.parse(norm_patched)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             after_tree = None
         if after_tree is not None:
             unbound_after, _, after_star = _analyze_python_scopes(after_tree)
             if after_star:
                 return []
             warnings = []
-            for symbol in sorted(deleted_symbols):
+            for symbol in sorted(effective_deleted):
                 if is_transient_symbol(symbol):
                     continue
                 ref_lines = sorted(unbound_after.get(symbol, ()))
@@ -765,12 +1292,16 @@ def detect_net_omitted_symbols(
                     )
             return warnings
 
-    retained_symbols = extract_declarations(norm_patched, filename)
-    omitted_symbols = deleted_symbols - retained_symbols
+    patched_masked: str | None = None
+    if ext != ".py":
+        patched_masked = mask_comments_and_strings(norm_patched, filename)
+    retained_symbols = extract_declarations(norm_patched, filename, _masked_content=patched_masked)
+    omitted_symbols = effective_deleted - retained_symbols
     if not omitted_symbols:
         return []
 
-    patched_masked = mask_comments_and_strings(norm_patched, filename)
+    if patched_masked is None:
+        patched_masked = mask_comments_and_strings(norm_patched, filename)
     patched_lines = patched_masked.splitlines()
 
     warnings = []

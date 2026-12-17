@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
-from .body_parser import detect_language
+from . import body_parser
+from .body_parser import ParsedTreeContext, detect_language
 
 logger = logging.getLogger(__name__)
 
@@ -114,8 +115,6 @@ def _extract_python_ast_symbols(source_text: str) -> list[SymbolMatch]:
     return symbols
 
 
-_MAX_BYTES = 5 * 1024 * 1024
-
 _JS_TS_VALUE_FUNC_TYPES = frozenset({
     "arrow_function",
     "function_expression",
@@ -136,8 +135,7 @@ _JS_TS_WRAPPER_EXPR_TYPES = frozenset({
 def _get_ts_parser(language: str):
     """Return a tree-sitter parser for language, or None if unavailable."""
     try:
-        from tree_sitter_language_pack import get_parser
-        return get_parser(language)
+        return body_parser.get_treesitter_parser(language)
     except Exception as exc:
         logger.debug("tree-sitter parser unavailable for %s: %s", language, exc)
         return None
@@ -864,43 +862,57 @@ _TS_LANGUAGE_EXTRACTORS = {
 }
 
 
-def extract_symbols(file_path: Union[str, Path], source_text: str) -> list[SymbolMatch]:
-    """Extract top-level and nested declaration spans from a single source file."""
-
+def _extract_symbols_with_tree(
+    file_path: Union[str, Path],
+    source_text: str,
+) -> tuple[list[SymbolMatch], Optional[ParsedTreeContext]]:
+    """Extract declaration spans and return the parsed tree-sitter context when used."""
     path_str = str(file_path)
     norm_text = source_text.replace("\r\n", "\n").replace("\r", "")
     language = detect_language(path_str, norm_text)
     if not language:
-        return []
+        return [], None
 
     source_bytes = norm_text.encode("utf-8")
-    if language == "python" and len(source_bytes) <= _MAX_BYTES:
+    if language == "python" and len(source_bytes) <= body_parser.MAX_BYTES_FOR_TREESITTER:
         syms = _extract_python_ast_symbols(norm_text)
         if syms:
-            return syms
+            return syms, None
 
     extractor = _TS_LANGUAGE_EXTRACTORS.get(language)
-    if extractor is not None and len(source_bytes) <= _MAX_BYTES:
+    if extractor is not None and not body_parser.is_treesitter_size_exceeded(norm_text):
         parser = _get_ts_parser(language)
         if parser is not None:
             tree = parser.parse(source_bytes)
-            return extractor(source_bytes, tree.root_node)
+            parsed_ctx = ParsedTreeContext(
+                tree=tree,
+                source_bytes=source_bytes,
+                norm_source=norm_text,
+                language=language,
+            )
+            return extractor(source_bytes, tree.root_node), parsed_ctx
 
-    return _extract_fallback_symbols(norm_text, language)
+    return _extract_fallback_symbols(norm_text, language), None
 
 
-def resolve_symbol(
+def extract_symbols(file_path: Union[str, Path], source_text: str) -> list[SymbolMatch]:
+    """Extract top-level and nested declaration spans from a single source file."""
+    symbols, _ = _extract_symbols_with_tree(file_path, source_text)
+    return symbols
+
+
+def resolve_symbol_with_tree(
     file_path: Union[str, Path],
     source_text: str,
     symbol_name: str,
     hint_start: Optional[int] = None,
     hint_end: Optional[int] = None,
-) -> SymbolMatch:
-    """Resolve a symbol name inside a single file to its 1-indexed line span."""
+) -> tuple[SymbolMatch, Optional[ParsedTreeContext]]:
+    """Resolve a symbol name inside a single file, returning its tree-sitter context if used."""
     if not symbol_name or not symbol_name.strip():
         raise ValueError("Error: symbol_name cannot be empty.")
 
-    candidates = extract_symbols(file_path, source_text)
+    candidates, parsed_ctx = _extract_symbols_with_tree(file_path, source_text)
     norm_query = _normalize_qualified(symbol_name)
     is_qualified = "." in norm_query
 
@@ -963,4 +975,22 @@ def resolve_symbol(
             "Pass a qualified name or start_line/end_line."
         )
 
-    return matches[0]
+    return matches[0], parsed_ctx
+
+
+def resolve_symbol(
+    file_path: Union[str, Path],
+    source_text: str,
+    symbol_name: str,
+    hint_start: Optional[int] = None,
+    hint_end: Optional[int] = None,
+) -> SymbolMatch:
+    """Resolve a symbol name inside a single file to its 1-indexed line span."""
+    match, _ = resolve_symbol_with_tree(
+        file_path,
+        source_text,
+        symbol_name,
+        hint_start=hint_start,
+        hint_end=hint_end,
+    )
+    return match

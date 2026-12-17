@@ -3,9 +3,18 @@ from __future__ import annotations
 
 import copy
 import os
+import threading
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from .batch_runner import (
+    BatchError,
+    BatchOutcome,
+    BatchProcessed,
+    BatchSkipped,
+    run_batch_items,
+)
 from .diagnostics import (
     _create_error_response,
     _handle_patch_file_value_error,
@@ -15,6 +24,7 @@ from .dry_run import (
     batch_patch_files,
 )
 from .patch_applier import _process_single_file_in_memory
+from .retry_stash import get_current_cancel_event, is_current_op_cancelled
 from .self_mod_safety import (
     _get_linter_suggestion,
     run_startup_recovery,
@@ -120,6 +130,7 @@ def _read_file_and_check_filters(
     folder_filter: Optional[str],
     file_filter: Optional[str],
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
 ) -> tuple[str, bool, Optional[bytes], Optional[dict]]:
     """Verify filters and read original file text content + raw byte snapshot."""
     filter_err = _check_path_filters(target_path, cwd, folder_filter, file_filter)
@@ -130,6 +141,7 @@ def _read_file_and_check_filters(
         target_path,
         allow_binary=False,
         raw_bytes_cache=raw_bytes_cache,
+        cache_lock=cache_lock,
     )
     if read_err:
         return "", True, None, read_err
@@ -346,6 +358,7 @@ def _execute_write_item(
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
     pre_resolved_source: Optional[ResolvedSource] = None,
     pre_prepared_item: Optional[dict[str, Any]] = None,
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict]]:
     """Prepare a single create/overwrite operation from code_content or source_file."""
     filter_err = _check_path_filters(target_path, cwd, item.get("folder_filter"), item.get("file_filter"))
@@ -356,6 +369,7 @@ def _execute_write_item(
         target_path,
         allow_binary=True,
         raw_bytes_cache=raw_bytes_cache,
+        cache_lock=cache_lock,
     )
     if read_err:
         return None, _create_error_response(f"Failed to read existing file: {read_err['error']}", target_file=target_file)
@@ -498,6 +512,7 @@ def _execute_delete_item(
     target_file: str,
     cwd: Path,
     raw_bytes_cache: Optional[dict[str, Optional[bytes]]] = None,
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict]]:
     """Prepare a transactional file deletion item."""
     filter_err = _check_path_filters(target_path, cwd, item.get("folder_filter"), item.get("file_filter"))
@@ -513,6 +528,7 @@ def _execute_delete_item(
         target_path,
         allow_binary=True,
         raw_bytes_cache=raw_bytes_cache,
+        cache_lock=cache_lock,
     )
     if read_err:
         return None, _create_error_response(
@@ -550,7 +566,12 @@ def _append_source_mutations(
     bypass_validation: bool = False,
 ) -> Optional[dict]:
     """Attach standalone cut_source/delete_source mutations to transaction plan."""
+    if is_current_op_cancelled():
+        return _create_error_response("Operation cancelled after timeout.")
+
     for source_path, mutations in source_mutations.items():
+        if is_current_op_cancelled():
+            return _create_error_response("Operation cancelled after timeout.")
         if not mutations:
             continue
         norm_src = os.path.normcase(str(source_path))
@@ -692,6 +713,166 @@ def _build_file_items(
         return [{"target_file": tf, "action": "patch", **copy.deepcopy(top_defaults)} for tf in target_files], True, None
 
     return [{"target_file": target_file, "action": "patch", **top_defaults}], False, None
+
+
+def _process_batch_item(
+    file_idx: int,
+    item: dict[str, Any],
+    target_path: Path,
+    *,
+    cwd: Path,
+    workspace: Workspace,
+    storage_path: Optional[str],
+    bypass_validation: bool,
+    multi_file_mode: bool,
+    source_mutations: dict[Path, list[ResolvedSource]],
+    raw_bytes_cache: dict[str, Optional[bytes]],
+    pre_resolved_sources: dict[int, ResolvedSource],
+    pre_prepared_items: dict[int, dict[str, Any]],
+    mutating_consumer_indices: set[int],
+    cut_mutations_by_norm: dict[str, list[ResolvedSource]],
+    cache_lock: Optional[AbstractContextManager[Any]] = None,
+) -> BatchOutcome:
+    """Process a single Phase 2 batch item in memory and return a typed BatchOutcome."""
+    tf = item["target_file"]
+    action = item.get("action", "patch")
+
+    if action == "write":
+        pf, err = _execute_write_item(
+            item=item,
+            target_path=target_path,
+            target_file=tf,
+            cwd=cwd,
+            workspace=workspace,
+            storage_path=storage_path,
+            bypass_validation=bypass_validation,
+            source_mutations=source_mutations,
+            raw_bytes_cache=raw_bytes_cache,
+            pre_resolved_source=pre_resolved_sources.get(file_idx),
+            pre_prepared_item=pre_prepared_items.get(file_idx),
+            cache_lock=cache_lock,
+        )
+        if err:
+            err_resp = _create_error_response(err, file_index=file_idx) if multi_file_mode else err
+            return BatchError(file_index=file_idx, error_response=err_resp)
+        assert pf is not None
+        return BatchProcessed(file_index=file_idx, entry=pf)
+
+    if action == "delete":
+        pf, err = _execute_delete_item(
+            item,
+            target_path,
+            tf,
+            cwd,
+            raw_bytes_cache=raw_bytes_cache,
+            cache_lock=cache_lock,
+        )
+        if err:
+            err_resp = _create_error_response(err, file_index=file_idx) if multi_file_mode else err
+            return BatchError(file_index=file_idx, error_response=err_resp)
+        assert pf is not None
+        return BatchProcessed(file_index=file_idx, entry=pf)
+
+    folder_filter = item.get("folder_filter")
+    file_filter = item.get("file_filter")
+    file_content, file_exists, original_bytes, filter_err = _read_file_and_check_filters(
+        target_path,
+        cwd,
+        folder_filter,
+        file_filter,
+        raw_bytes_cache=raw_bytes_cache,
+        cache_lock=cache_lock,
+    )
+    if filter_err:
+        if multi_file_mode:
+            return BatchError(
+                file_index=file_idx,
+                error_response=_create_error_response(filter_err, target_file=tf, file_index=file_idx),
+            )
+        return BatchError(
+            file_index=file_idx,
+            error_response=_create_error_response(filter_err, target_file=tf),
+        )
+
+    item_patch_content = item.get("patch_content")
+    is_creation_diff = item_patch_content is not None and (
+        "old_start=0" in item_patch_content or "@@ -0,0" in item_patch_content or "@@ -0 " in item_patch_content
+    )
+    if not file_exists and not is_creation_diff:
+        extra_nf = {"file_index": file_idx} if multi_file_mode else {}
+        return BatchError(
+            file_index=file_idx,
+            error_response=_create_error_response(
+                f"Target file not found at {target_path}. Use write_file to create new files or supply a valid patch_content creation diff.",
+                target_file=tf,
+                **extra_nf,
+            ),
+        )
+
+    prepared_item = pre_prepared_items[file_idx]
+    norm_target = os.path.normcase(str(target_path))
+    if norm_target in cut_mutations_by_norm:
+        cut_replacements = build_cut_source_replacements(cut_mutations_by_norm[norm_target])
+        prepared_item = merge_patch_item_with_cuts(prepared_item, cut_replacements)
+
+    item_kwargs = dict(prepared_item)
+    raw_skip_unmatched = bool(item_kwargs.pop("skip_unmatched", False))
+    item_skip_unmatched = False if file_idx in mutating_consumer_indices else raw_skip_unmatched
+    for k in ("target_file", "target_path", "file_content", "bypass_validation", "cwd", "storage_path", "action"):
+        item_kwargs.pop(k, None)
+
+    patched_content, occurrences, warnings, suggestion, err, engine = _process_single_file_in_memory(
+        target_file=tf,
+        target_path=target_path,
+        file_content=file_content,
+        bypass_validation=bypass_validation,
+        cwd=cwd,
+        storage_path=storage_path,
+        **item_kwargs,
+    )
+    if err:
+        if item_skip_unmatched and isinstance(err, dict) and err.get("no_match"):
+            return BatchSkipped(
+                file_index=file_idx,
+                entry={"target_file": tf, "reason": err.get("error", "Pattern not found.")},
+            )
+        extra_coords: dict[str, Any] = {}
+        if multi_file_mode:
+            extra_coords["file_index"] = file_idx
+        if isinstance(err, dict) and "replacement_index" in err:
+            extra_coords["replacement_index"] = err["replacement_index"]
+        if multi_file_mode:
+            err_msg = err.get("error", str(err)) if isinstance(err, dict) else str(err)
+            return BatchError(
+                file_index=file_idx,
+                error_response=_create_error_response(
+                    f"Validation failed for file {tf}: {err_msg}",
+                    target_file=tf,
+                    **extra_coords,
+                ),
+            )
+        return BatchError(
+            file_index=file_idx,
+            error_response=_create_error_response(err, target_file=tf, **extra_coords),
+        )
+
+    return BatchProcessed(
+        file_index=file_idx,
+        entry={
+            "target_file": tf,
+            "target_path": target_path,
+            "patched_content": patched_content,
+            "file_content": file_content,
+            "original_bytes": original_bytes,
+            "file_exists": file_exists,
+            "action": "patch",
+            "is_binary": False,
+            "occurrences": occurrences,
+            "warnings": warnings,
+            "suggestion": suggestion,
+            "engine": engine,
+        },
+    )
 
 
 def patch_file(  # noqa: C901 # NOSONAR
@@ -861,122 +1042,50 @@ def patch_file(  # noqa: C901 # NOSONAR
     }
 
     # Phase 2: Execute each file item using pre-resolved handoff and coalesced cut_source slices
-    for file_idx, (item, target_path) in enumerate(zip(file_items, resolved_paths)):
-        tf = item["target_file"]
-        action = item.get("action", "patch")
+    batch_pairs = list(zip(file_items, resolved_paths))
+    cache_lock = threading.Lock() if len(file_items) > 1 else None
+    cancel_event = get_current_cancel_event()
+    outcomes = run_batch_items(
+        batch_pairs,
+        lambda idx, pair: _process_batch_item(
+            idx,
+            pair[0],
+            pair[1],
+            cwd=cwd,
+            workspace=workspace,
+            storage_path=storage_path,
+            bypass_validation=bypass_validation,
+            multi_file_mode=multi_file_mode,
+            source_mutations=source_mutations,
+            raw_bytes_cache=raw_bytes_cache,
+            pre_resolved_sources=pre_resolved_sources,
+            pre_prepared_items=pre_prepared_items,
+            mutating_consumer_indices=mutating_consumer_indices,
+            cut_mutations_by_norm=cut_mutations_by_norm,
+            cache_lock=cache_lock,
+        ),
+        cancel_event=cancel_event,
+    )
 
-        if action == "write":
-            pf, err = _execute_write_item(
-                item=item,
-                target_path=target_path,
-                target_file=tf,
-                cwd=cwd,
-                workspace=workspace,
-                storage_path=storage_path,
-                bypass_validation=bypass_validation,
-                source_mutations=source_mutations,
-                raw_bytes_cache=raw_bytes_cache,
-                pre_resolved_source=pre_resolved_sources.get(file_idx),
-                pre_prepared_item=pre_prepared_items.get(file_idx),
-            )
-            if err:
-                if multi_file_mode:
-                    return _create_error_response(err, file_index=file_idx)
-                return err
-            assert pf is not None
+    if is_current_op_cancelled():
+        return _create_error_response("Operation cancelled after timeout.")
+
+    errors = [outcome for outcome in outcomes if isinstance(outcome, BatchError)]
+    if errors:
+        return min(errors, key=lambda err_outcome: err_outcome.file_index).error_response
+
+    for outcome in outcomes:
+        if isinstance(outcome, BatchSkipped):
+            skipped_files.append(outcome.entry)
+        else:
+            assert isinstance(outcome, BatchProcessed)
+            pf = outcome.entry
             processed_files.append(pf)
+            target_path = pf["target_path"]
+            tf = pf["target_file"]
             modifications[target_path] = pf["patched_content"]
             original_contents[str(target_path)] = pf["file_content"]
             original_contents[tf] = pf["file_content"]
-            continue
-
-        if action == "delete":
-            pf, err = _execute_delete_item(item, target_path, tf, cwd, raw_bytes_cache=raw_bytes_cache)
-            if err:
-                if multi_file_mode:
-                    return _create_error_response(err, file_index=file_idx)
-                return err
-            assert pf is not None
-            processed_files.append(pf)
-            modifications[target_path] = None
-            original_contents[str(target_path)] = pf["file_content"]
-            original_contents[tf] = pf["file_content"]
-            continue
-
-        folder_filter = item.get("folder_filter")
-        file_filter = item.get("file_filter")
-        file_content, file_exists, original_bytes, filter_err = _read_file_and_check_filters(
-            target_path, cwd, folder_filter, file_filter, raw_bytes_cache=raw_bytes_cache
-        )
-        if filter_err:
-            if multi_file_mode:
-                return _create_error_response(filter_err, target_file=tf, file_index=file_idx)
-            return _create_error_response(filter_err, target_file=tf)
-
-        item_patch_content = item.get("patch_content")
-        is_creation_diff = item_patch_content is not None and (
-            "old_start=0" in item_patch_content or "@@ -0,0" in item_patch_content or "@@ -0 " in item_patch_content
-        )
-        if not file_exists and not is_creation_diff:
-            extra_nf = {"file_index": file_idx} if multi_file_mode else {}
-            return _create_error_response(
-                f"Target file not found at {target_path}. Use write_file to create new files or supply a valid patch_content creation diff.",
-                target_file=tf,
-                **extra_nf,
-            )
-
-        prepared_item = pre_prepared_items[file_idx]
-        norm_target = os.path.normcase(str(target_path))
-        if norm_target in cut_mutations_by_norm:
-            cut_replacements = build_cut_source_replacements(cut_mutations_by_norm[norm_target])
-            prepared_item = merge_patch_item_with_cuts(prepared_item, cut_replacements)
-
-        item_kwargs = dict(prepared_item)
-        raw_skip_unmatched = bool(item_kwargs.pop("skip_unmatched", False))
-        item_skip_unmatched = False if file_idx in mutating_consumer_indices else raw_skip_unmatched
-        for k in ("target_file", "target_path", "file_content", "bypass_validation", "cwd", "storage_path", "action"):
-            item_kwargs.pop(k, None)
-
-        patched_content, occurrences, warnings, suggestion, err, engine = _process_single_file_in_memory(
-            target_file=tf,
-            target_path=target_path,
-            file_content=file_content,
-            bypass_validation=bypass_validation,
-            cwd=cwd,
-            storage_path=storage_path,
-            **item_kwargs,
-        )
-        if err:
-            if item_skip_unmatched and isinstance(err, dict) and err.get("no_match"):
-                skipped_files.append({"target_file": tf, "reason": err.get("error", "Pattern not found.")})
-                continue
-            extra_coords: dict[str, Any] = {}
-            if multi_file_mode:
-                extra_coords["file_index"] = file_idx
-            if isinstance(err, dict) and "replacement_index" in err:
-                extra_coords["replacement_index"] = err["replacement_index"]
-            if multi_file_mode:
-                err_msg = err.get("error", str(err)) if isinstance(err, dict) else str(err)
-                return _create_error_response(f"Validation failed for file {tf}: {err_msg}", target_file=tf, **extra_coords)
-            return _create_error_response(err, target_file=tf, **extra_coords)
-
-        original_contents[str(target_path)] = file_content
-        original_contents[tf] = file_content
-        modifications[target_path] = patched_content
-        processed_files.append({
-            "target_file": tf,
-            "target_path": target_path,
-            "patched_content": patched_content,
-            "file_content": file_content,
-            "original_bytes": original_bytes,
-            "file_exists": file_exists,
-            "action": "patch",
-            "is_binary": False,
-            "occurrences": occurrences,
-            "warnings": warnings,
-            "suggestion": suggestion,
-            "engine": engine,
-        })
 
     if not processed_files:
         return _create_error_response(
